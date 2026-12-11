@@ -1,0 +1,20 @@
+{
+  "command": "/Users/ruben/code/baldric/bin/baldricd",
+  "args": [],
+  "restart_policy": "always",
+  "display_name": "baldric Always-On Router (baldricd)",
+  "description": "Long-polls Telegram, ingests ~/.baldric/queue/, ticks timers, dispatches single-worker Intake/Worker/Dreamer runs via agentapi, and delivers outbox messages.",
+  "agent_permissions": {
+    "workspace_uris": [
+      "file:///Users/ruben/code/baldric"
+    ],
+    "access_grants": [
+      "read_file(/Users/ruben/.baldric)",
+      "write_file(/Users/ruben/.baldric)",
+      "command(/Users/ruben/code/baldric/bin/baldric)",
+      "command(gmail readonly)",
+      "command(gcalendar readonly)",
+      "command(rg)"
+    ]
+  }
+}

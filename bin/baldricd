@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/rust/target/release/baldricd"
+if [ -x "$BIN" ]; then
+  exec "$BIN" "$@"
+fi
+echo "baldricd Rust binary not built yet; run: (cd \"$ROOT/rust\" && cargo build --release)" >&2
+exit 1

@@ -1,0 +1,691 @@
+//! Compact prompt builders for Intake, Worker, Ingest, Daily Brief, and two-pass Dreamer runs.
+
+use chrono::Duration;
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+
+use crate::config::BaldricConfig;
+use crate::db::{format_iso, parse_iso, utc_now, utc_now_iso, BaldricDB, Event, LedgerItem, TopicHit};
+use crate::ingest::IngestSummary;
+use crate::memory::{find_stalled_blocked_tasks, list_tasks, scan_dream_deltas, surface_relevant_topics};
+
+fn read_capped(path: &Path, max_lines: usize) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return "(missing)".into();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max_lines {
+        return lines.join("\n").trim().to_string();
+    }
+    format!(
+        "{}\n... (truncated, {} total lines)",
+        lines[..max_lines].join("\n").trim(),
+        lines.len()
+    )
+}
+
+fn summarize_active_tasks(cfg: &BaldricConfig) -> String {
+    let tasks = list_tasks(&cfg.paths(), false).unwrap_or_default();
+    if tasks.is_empty() {
+        return "(none)".into();
+    }
+    tasks
+        .iter()
+        .take(20)
+        .map(|t| {
+            let w = t.meta_str("waiting_on");
+            let n = t.meta_str("next_check");
+            let waiting = if w.is_empty() {
+                String::new()
+            } else {
+                format!(" | waiting_on={w}")
+            };
+            let nxt = if n.is_empty() {
+                String::new()
+            } else {
+                format!(" | next_check={n}")
+            };
+            format!(
+                "- `{}` [{}, {}] {}{}{}",
+                t.slug,
+                t.status(),
+                t.complexity(),
+                t.title(),
+                waiting,
+                nxt
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_topic_pointers(hits: &[TopicHit]) -> String {
+    if hits.is_empty() {
+        return "(no matching topics in INDEX.md — check INDEX.md if needed)".into();
+    }
+    hits.iter()
+        .map(|h| format!("- `{}` — {} (entities: {})", h.path, h.description, h.entities))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_ledger_for_prompt(items: &[LedgerItem]) -> String {
+    if items.is_empty() {
+        return "(no active ledger items)".into();
+    }
+    items
+        .iter()
+        .take(40)
+        .map(|it| {
+            let due = it
+                .due_at
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|d| format!(" | due={d}"))
+                .unwrap_or_default();
+            let wait = if it.waiting_on.is_empty() {
+                String::new()
+            } else {
+                format!(" | waiting={}", it.waiting_on)
+            };
+            let surf = if it.surface_count > 0 {
+                format!(" | surfaced={}x", it.surface_count)
+            } else {
+                String::new()
+            };
+            format!(
+                "- `{}` [P{} | {} | {}] {}{}{}{} — {}",
+                it.id, it.priority, it.status, it.category, it.title, due, wait, surf, it.provenance
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn baldric_bin_str(cfg: &BaldricConfig) -> String {
+    cfg.repo_root
+        .join("bin")
+        .join("baldric")
+        .to_string_lossy()
+        .to_string()
+}
+
+pub fn build_intake_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    events: &[Event],
+) -> String {
+    let mut query_parts = Vec::new();
+    let mut formatted_events = Vec::new();
+    let mut bound_topics: Vec<String> = Vec::new();
+
+    for ev in events {
+        let text = ev
+            .payload
+            .get("text")
+            .or_else(|| ev.payload.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| serde_json::to_string(&ev.payload).unwrap_or_default());
+
+        let mut extra = String::new();
+        if let Some(tid) = ev.payload.get("thread_id").and_then(|v| v.as_i64()) {
+            extra.push_str(&format!(" | thread_id={tid}"));
+        }
+        if let Some(tslug) = ev
+            .payload
+            .get("topic_slug")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.push_str(&format!(" | topic=topics/{tslug}.md"));
+            if !bound_topics.iter().any(|t| t == tslug) {
+                bound_topics.push(tslug.to_string());
+            }
+        }
+        if let Some(hint) = ev.payload.get("requested_complexity").and_then(|v| v.as_str()) {
+            extra.push_str(&format!(" | user_tier_hint={hint}"));
+        }
+        if let Some(fwd) = ev.payload.get("forwarded_from").and_then(|v| v.as_str()) {
+            extra.push_str(&format!(" | forwarded_from={fwd}"));
+        }
+        if ev.kind == "timer_followup" {
+            let tmode = ev
+                .payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("remind");
+            extra.push_str(&format!(" | timer_mode={tmode}"));
+        } else if ev.kind == "worker_report" {
+            let wstatus = ev
+                .payload
+                .get("worker_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("done");
+            let wslug = ev
+                .task_slug
+                .as_deref()
+                .or_else(|| ev.payload.get("task_slug").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if let Some(repo) = ev.payload.get("repo_name").and_then(|v| v.as_str()) {
+                extra.push_str(&format!(" | repo={repo}"));
+            }
+            extra.push_str(&format!(" | task={wslug} | worker_status={wstatus}"));
+            if let Some(q) = ev.payload.get("question").and_then(|v| v.as_str()) {
+                extra.push_str(&format!(" | approval_question={q}"));
+            }
+            if let Some(arts) = ev.payload.get("artifacts") {
+                extra.push_str(&format!(
+                    " | artifacts={}",
+                    serde_json::to_string(arts).unwrap_or_default()
+                ));
+            }
+        }
+        query_parts.push(text.clone());
+        formatted_events.push(format!(
+            "- [event #{} | {}/{} | {}{}] {}",
+            ev.id, ev.source, ev.kind, ev.created_at, extra, text
+        ));
+    }
+
+    let paths = cfg.paths();
+    let hits = surface_relevant_topics(&paths, db, &query_parts.join(" "), cfg.top_k_topics)
+        .unwrap_or_default();
+    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let reported = read_capped(&paths.reported_file(), 20);
+    let active_tasks = summarize_active_tasks(cfg);
+    let tracked_repos = db
+        .list_project_states(Some(&["active", "paused"]), false, 15)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| format!("`{}`", p.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tracked_repos_str = if tracked_repos.is_empty() {
+        "(none)".into()
+    } else {
+        tracked_repos
+    };
+    let bound_topics_section = if bound_topics.is_empty() {
+        String::new()
+    } else {
+        let mut blocks = Vec::new();
+        for slug in &bound_topics {
+            let p = paths.topics_dir().join(format!("{slug}.md"));
+            let body = read_capped(&p, cfg.max_topic_lines);
+            blocks.push(format!("### topics/{slug}.md\n{body}"));
+        }
+        format!("\n## Bound Thread Topic(s) (Preloaded)\n{}\n", blocks.join("\n\n"))
+    };
+    let baldric_bin = baldric_bin_str(cfg);
+
+    format!(
+        "You are **baldric Intake** (run `{run_id}`). Follow the `baldric-intake` skill in `{repo}/.agents/skills/baldric-intake/SKILL.md`.\n\n\
+State home: `{home}`\n\
+CLI helper: `{baldric_bin}`\n\n\
+## PREFERENCES.md (Always Loaded)\n\
+{prefs}\n\
+{bound_topics_section}\n\
+## Top Relevant Topic Pointers (read_file only if needed)\n\
+{pointers}\n\n\
+## Active Tasks\n\
+{active_tasks}\n\n\
+## Tracked Repos (for cross-repo delegation)\n\
+{tracked_repos_str}\n\n\
+## Recently Reported (do not repeat)\n\
+{reported}\n\n\
+## Incoming Event Batch\n\
+{batch}\n\n\
+## Your Job\n\
+1. Triage the batch:\n\
+   - **Threaded Mode:** If an incoming event carries `thread_id=<tid>`, ALWAYS pass `--thread <tid>` on `{baldric_bin} send` (and on `{baldric_bin} repo-dispatch`) so your reply lands in the same Telegram thread. If it also carries `topic=topics/<slug>.md`, treat that preloaded topic as primary context and file durable `#direct` updates into `<slug>` via `{baldric_bin} topic write <slug> ...`.\n\
+   - If it is a quick question, status check, or direct preference update (`#direct`), handle it directly and send a concise reply via `{baldric_bin} send [--thread <tid>] \"<message>\"`.\n\
+   - **Cross-Repo Delegation:** If the user asks to inspect, debug, or change code in one of the tracked repos above (e.g. `tsuba`, `bonsai`, `mondrian`), delegate directly to that repo's Antigravity workspace:\n\
+     `{baldric_bin} repo-dispatch <repo> \"<clear, self-contained ask>\" [--new] [--thread <tid>]`\n\
+     Then send a crisp 1-line ack (`{baldric_bin} send [--thread <tid>] \"Sent to <repo>...\"`).\n\
+   - **Diagrams & Plots:** When an explanation or report benefits from a clean diagram or chart (without generative images), render gnuplot, SVG, or Graphviz DOT via `{baldric_bin} render <gnuplot|svg|dot> ...` and attach the PNG via `{baldric_bin} send [--thread <tid>] --file <path>` (or embed PDF/PNG in Pandoc).\n\
+   - If the user mentions something they need to do, follow up on, or remember for their daily brief, record it in the Action Ledger with provenance (`#direct` or `#time:YYYY-MM-DD (src: ...)`) via:\n\
+     `{baldric_bin} ledger add \"<title>\" --priority <0|1|2|3> --source telegram --source-ref \"<ref>\" --provenance \"#direct (src: telegram)\" [--due \"<ISO>\"]`\n\
+   - **Worker & Repo Reports (`worker_report`):** You are the **single Chief-of-Staff voice** to the user. Sync the Action Ledger immediately (if `worker_status=done`, close any matching ledger item via `{baldric_bin} ledger done <L-xxx>`; if `blocked`/`approval`, keep it `waiting`). Translate the worker's (or `repo_worker`'s) technical output into a crisp, scannable Telegram update via `{baldric_bin} send [--thread <tid>]`:\n\
+     - If `worker_status=approval`, send with `--kind approval --task <slug>` so Telegram renders Approve/Reject buttons.\n\
+     - If `worker_status=done` or `failed`, send a short outcome; if the worker produced a report/artifact file the user wants to read on Telegram, attach it directly with `{baldric_bin} send [--thread <tid>] --file \"<path>\" \"<short caption>\"`.\n\
+     - If `worker_status=progress`, stay quiet unless the user needs to know.\n\
+   - **Timers (`timer_followup`):** If `timer_mode=remind` (the default), ONLY send a concise Telegram reminder (or ask if the user wants to start the task) — **NEVER auto-dispatch a Worker**. Only auto-dispatch a Worker on a timer when `timer_mode=execute` (which is only set if the user explicitly asked \"do X at <time>\").\n\
+   - If it requires multi-step or stateful agent execution right now (user explicitly asked you to do it now, or `timer_mode=execute`), create/update the task via `{baldric_bin} task create \"<title>\" --complexity <simple|standard|medium|complex>` (respect any `user_tier_hint`), then enqueue worker dispatch via `{baldric_bin} dispatch <slug>` and send a brief acknowledgment if appropriate.\n\
+   - If nothing needs to be communicated to the user, stay quiet.\n\
+2. When done, ALWAYS mark this run complete:\n\
+   `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
+        repo = cfg.repo_root.display(),
+        home = paths.home.display(),
+        pointers = format_topic_pointers(&hits),
+        batch = formatted_events.join("\n"),
+    )
+}
+
+pub fn build_worker_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    task_slug: &str,
+    trigger_event: Option<&Event>,
+) -> String {
+    let paths = cfg.paths();
+    let task_path = paths.tasks_dir().join(format!("{task_slug}.md"));
+    let task_text = read_capped(&task_path, 160);
+    let query = format!(
+        "{task_slug} {}",
+        task_text.chars().take(500).collect::<String>()
+    );
+    let hits = surface_relevant_topics(&paths, db, &query, cfg.top_k_topics).unwrap_or_default();
+    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let baldric_bin = baldric_bin_str(cfg);
+
+    let trigger_section = if let Some(ev) = trigger_event {
+        format!(
+            "\n## Trigger Event\n- [{}/{}] {}\n",
+            ev.source,
+            ev.kind,
+            serde_json::to_string(&ev.payload).unwrap_or_default()
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "You are **baldric Worker** for task `{task_slug}` (run `{run_id}`). Follow the `baldric-worker` skill in `{repo}/.agents/skills/baldric-worker/SKILL.md`.\n\n\
+State home: `{home}`\n\
+Task file: `{tpath}`\n\
+CLI helper: `{baldric_bin}`\n\n\
+## PREFERENCES.md\n\
+{prefs}\n\n\
+## Top Relevant Topic Pointers (read_file only if needed)\n\
+{pointers}\n\n\
+## Task File\n\
+{task_text}\n\
+{trigger_section}\n\
+## Your Job\n\
+1. Work in small, verified increments and keep `{tpath}` updated on disk (`{baldric_bin} task update {task_slug} ...`).\n\
+2. **Verify before done:** never mark `done` until verification checkboxes pass and artifacts exist.\n\
+3. **Report through Intake (do NOT call `{baldric_bin} send` directly):** Intake is the single voice to Telegram and keeps the Action Ledger in sync. Always communicate outcomes, blockers, and approval requests via `{baldric_bin} report`:\n\
+   - **Need user approval or external input:**\n\
+     - `{baldric_bin} task update {task_slug} --status blocked --waiting-on \"approval: <reason>\"`\n\
+     - `{baldric_bin} report {task_slug} --status approval --run-id {run_id} --question \"<clear approval question + proposed action>\" \"<concise context + key findings>\"`\n\
+     - Stop cleanly; when the user replies or taps Approve/Reject in Telegram, `baldricd` resumes this task.\n\
+   - **Blocked on external event / time:**\n\
+     - `{baldric_bin} timer followup --in 4h --task {task_slug} \"<what to re-check>\"`\n\
+     - `{baldric_bin} task update {task_slug} --status blocked --waiting-on \"<what>\" --next-check \"<ISO>\"`\n\
+     - `{baldric_bin} report {task_slug} --status blocked --run-id {run_id} \"<what is blocked and next check>\"`\n\
+4. If the task is too complex for your model tier, escalate one tier (`standard` → `medium` → `complex`):\n\
+   - `{baldric_bin} task update {task_slug} --complexity <medium|complex> --note \"Escalated: <reason>\"`\n\
+   - `{baldric_bin} dispatch {task_slug} --new-conversation`\n\
+5. When done (all verification checkboxes pass), report back to Intake and ALWAYS close the run:\n\
+   - `{baldric_bin} task update {task_slug} --verified --status done --note \"<verified outcome>\"`\n\
+   - `{baldric_bin} report {task_slug} --status done --run-id {run_id} [--artifact \"<path>\"] \"<concise verified outcome>\"`\n\
+   - `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
+        repo = cfg.repo_root.display(),
+        home = paths.home.display(),
+        tpath = task_path.display(),
+        pointers = format_topic_pointers(&hits),
+    )
+}
+
+pub fn build_dreamer_prompt(cfg: &BaldricConfig, db: &BaldricDB, run_id: &str) -> String {
+    let paths = cfg.paths();
+    let deltas = scan_dream_deltas(&paths, db, cfg).ok();
+    let last_dreamed = deltas
+        .as_ref()
+        .map(|d| d.last_dreamed_at.clone())
+        .unwrap_or_else(|| "never".into());
+    let deltas_json = deltas
+        .as_ref()
+        .and_then(|d| serde_json::to_string_pretty(d).ok())
+        .unwrap_or_else(|| "{}".into());
+    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let index_text = read_capped(&paths.index_file(), 120);
+    let baldric_bin = baldric_bin_str(cfg);
+
+    format!(
+        "You are **baldric Consolidator / Dreamer** (run `{run_id}`). Follow the `baldric-dreamer` skill in `{repo}/.agents/skills/baldric-dreamer/SKILL.md`.\n\n\
+State home: `{home}`\n\
+CLI helper: `{baldric_bin}`\n\n\
+## PREFERENCES.md (keep < {max_pref} lines)\n\
+{prefs}\n\n\
+## Current INDEX.md\n\
+{index_text}\n\n\
+## Delta Manifest (since last_dreamed_at = {last_dreamed})\n\
+```json\n\
+{deltas_json}\n\
+```\n\n\
+## Two-Pass Dreaming Procedure\n\
+1. **Pass 1 — Extract candidate deltas:** Inspect ONLY the deltas listed above (`changed_tasks`, `ledger_history_deltas`, `changed_projects`, `topic_thread_messages`, and `reported.md` if changed). Apply the strict promotion bar:\n\
+   - Promote ONLY facts that are **verified** (observed or `#direct`), **durable** (still useful in 6 weeks), and **non-obvious** — including recurring household/home patterns (e.g. into `topics/home.md`), side-project/hobby interests (e.g. into `topics/interests.md`), and durable nuggets from topic-bound Telegram threads (into their matching `topics/<topic_slug>.md`).\n\
+   - Tag every promoted fact with `#direct` or `#time:YYYY-MM-DD` plus a source pointer `(src: ...)`.\n\
+   - Leave transient status, guesses, one-off errands, and debug steps out of `topics/*.md`.\n\
+2. **Pass 2 — Merge in place:** For each affected topic, read `topics/<name>.md`, merge/deduplicate/prune superseded bullets in place (`#direct` overrides older inferred notes), cap each topic at <= {max_top} lines (split into two files if over cap), write via `{baldric_bin} topic write <slug> --description \"...\" --entities \"...\"`, and keep `PREFERENCES.md` under {max_pref} lines.\n\
+3. **Housekeeping:**\n\
+   - Run `{baldric_bin} task archive-done` to move closed tasks to `archive/`.\n\
+   - Refresh `{brief}` with open tasks, stalled blocked items, and notable updates.\n\
+   - Only send a Telegram digest if there are stalled items or meaningful updates (`start quiet`).\n\
+4. **Finish:**\n\
+   - Run `{baldric_bin} dream-mark` to advance `last_dreamed_at` and resync FTS5.\n\
+   - ALWAYS run `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`.\n",
+        repo = cfg.repo_root.display(),
+        home = paths.home.display(),
+        max_pref = cfg.max_preferences_lines,
+        max_top = cfg.max_topic_lines,
+        brief = paths.brief_file().display(),
+    )
+}
+
+pub fn build_ingest_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    summary: &IngestSummary,
+) -> String {
+    let paths = cfg.paths();
+    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let open_items = db
+        .list_ledger_items(Some(&["open", "in_progress", "waiting", "snoozed"]), false, 60)
+        .unwrap_or_default();
+    let baldric_bin = baldric_bin_str(cfg);
+    let today = utc_now_iso()[..10].to_string();
+
+    let mut gmail_section = String::new();
+    if summary.gmail_due && cfg.gmail_enabled {
+        let last_ep = db.get_kv("last_gmail_ingest_epoch").ok().flatten();
+        let time_filter = match last_ep.as_deref().filter(|s| !s.is_empty()) {
+            Some(ep) => format!("after:{ep}"),
+            None => "newer_than:7d".into(),
+        };
+        let gmail_q = format!("{} {time_filter}", cfg.gmail_query).trim().to_string();
+        gmail_section = format!(
+            "\n## Gmail Read-Only Delta Check (STRICTLY `gmail readonly` ONLY — NEVER `gmail mutate`)\n\
+1. Run ONE cheap header search first:\n   `gmail readonly search \"{gmail_q}\" --max 15`\n\
+2. If it returns 0 messages, skip straight to `{baldric_bin} gmail-mark` (do not read any emails).\n\
+3. If messages exist, ignore newsletters, promotions, shipping ads, and automated receipts. Run `gmail readonly read` ONLY on threads that look like real obligations.\n\
+4. For each genuine obligation, add/update in the Action Ledger with `source=gmail` and `source_ref=gmail:<thread_or_msg_id>`:\n   `{baldric_bin} ledger add \"<concise action title>\" --priority <0|1|2|3> --source gmail --source-ref \"gmail:<id>\" --provenance \"#time:{today} (src: gmail:<id>)\" [--due \"<ISO>\"] --actor ingest`\n\
+5. Always advance the Gmail watermark when done:\n   `{baldric_bin} gmail-mark`\n"
+        );
+    }
+
+    let mut calendar_section = String::new();
+    if summary.gcalendar_due && cfg.gcalendar_enabled {
+        let end_day = (utc_now() + Duration::days(cfg.gcalendar_lookahead_days))
+            .format("%Y-%m-%d")
+            .to_string();
+        calendar_section = format!(
+            "\n## Google Calendar Read-Only Check (STRICTLY `gcalendar readonly` ONLY — NEVER `gcalendar mutate`)\n\
+1. Check `topics/calendar.md` (if present) for secondary calendar IDs (such as `RB oncall calendar`) and interpretation rules.\n\
+2. Run `gcalendar readonly events --start {today}T00:00:00Z --end {end_day}T23:59:59Z --max 25 --json` on the primary calendar AND any secondary calendars (`--cal <id>`).\n\
+3. For any upcoming event requiring prep, travel, or a deadline, add/update in the Action Ledger (`source=gcalendar`, `source_ref=gcal:<event_id>`).\n\
+4. Always advance the Calendar watermark when done:\n   `{baldric_bin} gcalendar-mark`\n"
+        );
+    }
+
+    let sync_meta = json!({
+        "since_iso": summary.since_iso,
+        "maintenance": summary.maintenance,
+        "upserted_by_source": summary.upserted_by_source,
+        "prefilter": summary.prefilter,
+        "needs_llm_triage": summary.needs_llm_triage,
+        "gmail_due": summary.gmail_due,
+        "gcalendar_due": summary.gcalendar_due,
+    });
+    let sync_json = serde_json::to_string_pretty(&sync_meta).unwrap_or_else(|_| "{}".into());
+    let cands_json =
+        serde_json::to_string_pretty(&summary.raw_candidates).unwrap_or_else(|_| "[]".into());
+    let proj_state = read_capped(&paths.topics_dir().join("projects-state.md"), 40);
+
+    format!(
+        "You are **baldric Ingest** (run `{run_id}`). Follow the `baldric-ingest` skill in `{repo}/.agents/skills/baldric-ingest/SKILL.md`.\n\n\
+State home: `{home}`\n\
+CLI helper: `{baldric_bin}`\n\n\
+## PREFERENCES.md\n\
+{prefs}\n\n\
+## Existing Active/Snoozed Ledger Items (deduplicate against these!)\n\
+{ledger}\n\n\
+## Tracked Projects State\n\
+{proj_state}\n\n\
+## Tier-0 / Tier-0.5 Sync Summary\n\
+```json\n\
+{sync_json}\n\
+```\n\n\
+## New Raw Intake Candidates (since {since})\n\
+```json\n\
+{cands_json}\n\
+```\n\
+{gmail_section}{calendar_section}\n\
+## Your Job\n\
+1. Review any Gmail delta, Calendar lookahead, and raw candidates above. Ignore casual chat, newsletters, or already-resolved Q&A.\n\
+2. For any `source: \"antigravity\"` conversation candidate:\n\
+   - If `local_extracted_claims` is present, it was extracted locally by Tier-0.5 across ALL unseen user turns — verify each claim against the ledger and `turns`.\n\
+   - Update global tracked project state via `{baldric_bin} project update \"<project_name>\" --state \"...\" --leftovers \"...\" --conv-id \"<cid>\" --conv-title \"<title>\"`.\n\
+   - Promote ONLY concrete leftovers or deferred actions into the Action Ledger.\n\
+3. Add/update any other genuine obligation, bill, commitment, or follow-up with clear provenance.\n\
+4. Stay quiet during routine ingestion unless an urgent P0 deadline is imminent within 2 hours.\n\
+5. ALWAYS finish cleanly:\n\
+   - `{baldric_bin} ingest-mark`\n\
+   - `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
+        repo = cfg.repo_root.display(),
+        home = paths.home.display(),
+        ledger = format_ledger_for_prompt(&open_items),
+        since = summary.since_iso,
+    )
+}
+
+pub fn build_brief_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    manual: bool,
+) -> String {
+    let paths = cfg.paths();
+    let today = utc_now_iso()[..10].to_string();
+    let last_brief = db
+        .get_kv_or("last_brief_at", "1970-01-01T00:00:00Z")
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let reported = read_capped(&paths.reported_file(), 15);
+    let active_ledger = db
+        .list_ledger_items(Some(&["open", "in_progress", "waiting"]), false, 50)
+        .unwrap_or_default();
+    let recent_history = db
+        .get_ledger_history(None, Some(&last_brief), 40)
+        .unwrap_or_default();
+    let active_tasks = summarize_active_tasks(cfg);
+    let stalled = find_stalled_blocked_tasks(&paths, cfg.stalled_blocked_hours).unwrap_or_default();
+    let stalled_lines = if stalled.is_empty() {
+        "(none)".into()
+    } else {
+        stalled
+            .iter()
+            .map(|t| format!("- `{}` {} (waiting_on={})", t.slug, t.title(), t.meta_str("waiting_on")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let timers = db.list_timers(true).unwrap_or_default();
+    let timers_lines = if timers.is_empty() {
+        "(none)".into()
+    } else {
+        timers
+            .iter()
+            .take(15)
+            .map(|t| format!("- `{}` [{}] due {}: {}", t.id, t.kind, t.due_at, t.title))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let baldric_bin = baldric_bin_str(cfg);
+
+    let calendar_section = if cfg.gcalendar_enabled {
+        let end_day = (utc_now() + Duration::days(cfg.gcalendar_lookahead_days))
+            .format("%Y-%m-%d")
+            .to_string();
+        format!(
+            "\n## Google Calendar Check (STRICTLY `gcalendar readonly` ONLY — NEVER `gcalendar mutate`)\n\
+- Check `topics/calendar.md` (if present) for secondary calendar IDs (such as `RB oncall calendar`).\n\
+- Run `gcalendar readonly today --json` and `gcalendar readonly events --start {today}T00:00:00Z --end {end_day}T23:59:59Z --max 25 --json` on primary and relevant secondary calendars (`--cal <id>`).\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let dedup_key = if manual {
+        format!("brief:{run_id}")
+    } else {
+        format!("brief:{today}")
+    };
+    let hist_json = serde_json::to_string_pretty(&recent_history).unwrap_or_else(|_| "[]".into());
+
+    format!(
+        "You are **baldric Chief of Staff — Daily Brief** (run `{run_id}`, date `{today}`). Follow the `baldric-brief` skill in `{repo}/.agents/skills/baldric-brief/SKILL.md`.\n\n\
+State home: `{home}`\n\
+Brief file: `{brief}`\n\
+CLI helper: `{baldric_bin}`\n\n\
+## PREFERENCES.md\n\
+{prefs}\n\n\
+## Prioritized Action Ledger (open / in_progress / waiting)\n\
+{ledger}\n\n\
+## Ledger State Changes Since Last Brief ({last_brief})\n\
+```json\n\
+{hist_json}\n\
+```\n\n\
+## Active Tasks\n\
+{active_tasks}\n\n\
+## Stalled Blocked Tasks (>{stalled_h}h)\n\
+{stalled_lines}\n\n\
+## Active Timers\n\
+{timers_lines}\n\n\
+## Recently Reported\n\
+{reported}\n\
+{calendar_section}\n\
+## Your Job\n\
+1. Re-evaluate priorities if any ledger item has been surfaced 3+ times without action, became overdue, or changed state.\n\
+2. Write a tight, high-signal daily brief to `{brief}` and deliver the same clean text to Telegram:\n\
+   - **No `L-xxx` IDs** — use a single continuous **numbered list** (`1.`, `2.`, `3.`, ...).\n\
+   - **Mention each item ONCE** — zero duplication across sections or calendar.\n\
+   - **No \"Changed Since Last Brief\" section** and **no boilerplate**.\n\
+   - **Do NOT pad** by listing coding projects.\n\
+   - **Structure** (omit empty sections, keep under ~15 lines): Date header + 1-line Calendar/On-call summary (if any), **Today**, **Coming up**, and optional 1–2 line **conversational nudge** at the end.\n\
+3. Mark surfaced ledger items: `{baldric_bin} ledger mark-surfaced <L-001> ...`\n\
+4. Deliver to Telegram: `{baldric_bin} send --kind digest --dedup-key \"{dedup_key}\" \"<brief text>\"`\n\
+5. ALWAYS finish cleanly:\n\
+   - `{baldric_bin} brief-mark`\n\
+   - `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
+        repo = cfg.repo_root.display(),
+        home = paths.home.display(),
+        brief = paths.brief_file().display(),
+        ledger = format_ledger_for_prompt(&active_ledger),
+        stalled_h = cfg.stalled_blocked_hours,
+    )
+}
+
+pub fn build_weekly_review_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    manual: bool,
+    thread_id: Option<i64>,
+) -> String {
+    let paths = cfg.paths();
+    let now = utc_now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let week_ago = format_iso(now - Duration::days(7));
+    let stale_cutoff = now - Duration::days(14);
+
+    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let index_text = read_capped(&paths.index_file(), 80);
+    let week_history = db
+        .get_ledger_history(None, Some(&week_ago), 60)
+        .unwrap_or_default();
+    let week_hist_compact: Vec<serde_json::Value> = week_history
+        .into_iter()
+        .filter(|h| h.event_type != "surfaced")
+        .map(|h| {
+            let item = db.get_ledger_item(&h.item_id).ok().flatten();
+            json!({
+                "title": item.as_ref().map(|i| i.title.as_str()).unwrap_or(""),
+                "category": item.as_ref().map(|i| i.category.as_str()).unwrap_or(""),
+                "event_type": h.event_type,
+                "new_value": h.new_value,
+                "reason": h.reason,
+                "changed_at": h.changed_at,
+            })
+        })
+        .collect();
+
+    let all_projects = db
+        .list_project_states(Some(&["active", "paused"]), false, 30)
+        .unwrap_or_default();
+    let mut moved_projects = Vec::new();
+    let mut stale_projects = Vec::new();
+    for p in &all_projects {
+        let act_dt = parse_iso(&p.last_activity_at).ok();
+        let line = format!(
+            "- **{}** [{}] (last: {}) — state: {} | leftovers: {}",
+            p.name,
+            p.status,
+            &p.last_activity_at[..10.min(p.last_activity_at.len())],
+            if p.current_state.is_empty() { "-" } else { &p.current_state },
+            if p.leftovers.is_empty() { "none" } else { &p.leftovers },
+        );
+        if act_dt.map(|d| d >= now - Duration::days(7)).unwrap_or(false) {
+            moved_projects.push(line.clone());
+        }
+        if act_dt.map(|d| d < stale_cutoff).unwrap_or(false) && !p.leftovers.is_empty() {
+            stale_projects.push(line);
+        }
+    }
+
+    let moved_str = if moved_projects.is_empty() {
+        "(none)".into()
+    } else {
+        moved_projects.join("\n")
+    };
+    let stale_str = if stale_projects.is_empty() {
+        "(none)".into()
+    } else {
+        stale_projects.join("\n")
+    };
+    let hist_json = serde_json::to_string_pretty(&week_hist_compact).unwrap_or_else(|_| "[]".into());
+    let baldric_bin = baldric_bin_str(cfg);
+    let dedup_key = if manual {
+        format!("review:{run_id}")
+    } else {
+        format!("review:{today}")
+    };
+    let thread_flag = thread_id
+        .map(|tid| format!("--thread {tid} "))
+        .unwrap_or_default();
+
+    format!(
+        "You are **baldric Chief of Staff — Weekly Review** (run `{run_id}`, week ending `{today}`). Follow `.agents/skills/baldric-review/SKILL.md`.\n\n\
+State home: `{home}`\n\
+CLI helper: `{baldric_bin}`\n\n\
+## PREFERENCES.md\n\
+{prefs}\n\n\
+## Projects Active This Week\n\
+{moved_str}\n\n\
+## Projects Idle >14 Days With Open Leftovers\n\
+{stale_str}\n\n\
+## Ledger Activity (Last 7 Days)\n\
+```json\n\
+{hist_json}\n\
+```\n\n\
+## Current Memory Index (INDEX.md)\n\
+{index_text}\n\n\
+## Your Job\n\
+1. Synthesize a crisp, 6–12 line **Weekly Review** for Telegram (no `L-xxx` IDs, no boilerplate, omit empty sections):\n\
+   - **Moved this week:** brief recap of fun/side projects and home/life items that moved or closed.\n\
+   - **Idle >14d with leftovers:** list any stale projects above and ask whether to keep active, pause, or park.\n\
+   - **Memory check:** mention 1–2 notable durable facts recently captured (or ask if anything in `topics/home.md` / `topics/interests.md` needs correcting).\n\
+2. Deliver to Telegram:\n\
+   `{baldric_bin} send {thread_flag}--kind digest --dedup-key \"{dedup_key}\" \"<weekly review text>\"`\n\
+3. ALWAYS finish cleanly:\n\
+   - `{baldric_bin} review-mark`\n\
+   - `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
+        home = paths.home.display(),
+    )
+}

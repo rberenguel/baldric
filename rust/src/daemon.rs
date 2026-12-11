@@ -1,0 +1,2100 @@
+//! `baldricd`: Always-on local router daemon (Telegram + queue/ + timers + single-worker dispatch + outbox).
+
+use anyhow::Result;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use crate::agentapi::{AgentDispatcher, AntigravityDispatcher};
+use crate::config::BaldricConfig;
+use crate::db::{format_iso, utc_now, utc_now_iso, BaldricDB, Event, LedgerUpdate, ProjectStateUpdate};
+use crate::ingest::run_deterministic_ingest;
+use crate::ledger::{format_ledger_telegram, ledger_maintenance, parse_duration, render_ledger_markdown};
+use crate::locks::is_locked;
+use crate::memory::{
+    append_reported, audit_memory_health, create_task, ensure_topic_exists, init_state, list_tasks,
+    parse_task_file, resolve_task_path, scan_dream_deltas, slugify, update_task, CreateTaskOpts,
+    UpdateTaskOpts,
+};
+use crate::projects::{
+    extract_latest_assistant_reply, format_projects_telegram, format_tracked_projects_telegram,
+    scan_antigravity_conversations, scan_code_projects,
+};
+use crate::prompts::{
+    build_brief_prompt, build_dreamer_prompt, build_ingest_prompt, build_intake_prompt,
+    build_weekly_review_prompt, build_worker_prompt,
+};
+use crate::telegram::{approval_inline_keyboard, TelegramClient, TelegramTransport};
+
+pub fn extract_forward_origin(msg: &Value) -> String {
+    if let Some(origin) = msg.get("forward_origin").and_then(|v| v.as_object()) {
+        let otype = origin.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if otype == "user" {
+            if let Some(u) = origin.get("sender_user").and_then(|v| v.as_object()) {
+                let first = u.get("first_name").and_then(|v| v.as_str()).unwrap_or("");
+                let last = u.get("last_name").and_then(|v| v.as_str()).unwrap_or("");
+                let full = format!("{first} {last}").trim().to_string();
+                if !full.is_empty() {
+                    return full;
+                }
+                return u
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+        } else if otype == "hidden_user" {
+            return origin
+                .get("sender_user_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        } else if otype == "chat" || otype == "channel" {
+            if let Some(ch) = origin
+                .get("sender_chat")
+                .or_else(|| origin.get("chat"))
+                .and_then(|v| v.as_object())
+            {
+                return ch
+                    .get("title")
+                    .or_else(|| ch.get("username"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+            }
+        }
+    }
+    if let Some(name) = msg.get("forward_sender_name").and_then(|v| v.as_str()) {
+        if !name.trim().is_empty() {
+            return name.trim().to_string();
+        }
+    }
+    if let Some(u) = msg.get("forward_from").and_then(|v| v.as_object()) {
+        let first = u.get("first_name").and_then(|v| v.as_str()).unwrap_or("");
+        let last = u.get("last_name").and_then(|v| v.as_str()).unwrap_or("");
+        return format!("{first} {last}").trim().to_string();
+    }
+    String::new()
+}
+
+pub fn detect_complexity_hint(text: &str) -> Option<&'static str> {
+    let lower = format!(" {} ", text.to_lowercase());
+    if [" #high ", " @high ", " #complex ", " @pro ", " neon high "]
+        .iter()
+        .any(|tok| lower.contains(tok))
+    {
+        return Some("complex");
+    }
+    if [" #medium ", " @medium ", " #neon ", " @neon ", " neon medium "]
+        .iter()
+        .any(|tok| lower.contains(tok))
+    {
+        return Some("medium");
+    }
+    if [" #flash ", " @flash ", " #cheap "]
+        .iter()
+        .any(|tok| lower.contains(tok))
+    {
+        return Some("standard");
+    }
+    None
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TickReport {
+    pub telegram_ingested: usize,
+    pub queue_ingested: usize,
+    pub timers_fired: usize,
+    pub runs_reconciled: usize,
+    pub dispatched_run: Option<String>,
+    pub outbox_sent: usize,
+}
+
+pub struct BaldricDaemon<T: TelegramTransport, D: AgentDispatcher> {
+    pub cfg: BaldricConfig,
+    pub db: BaldricDB,
+    pub telegram: T,
+    pub dispatcher: D,
+    pub verbose: bool,
+}
+
+impl BaldricDaemon<TelegramClient, AntigravityDispatcher> {
+    pub fn from_config(cfg: BaldricConfig, verbose: bool) -> Result<Self> {
+        let db = BaldricDB::open(cfg.paths().db_file())?;
+        init_state(&cfg, &db)?;
+        let telegram = TelegramClient::new(
+            cfg.telegram_bot_token(),
+            cfg.telegram_allowed_chat_id,
+            cfg.telegram_poll_timeout_sec,
+            cfg.rate_limit_max_messages,
+            cfg.rate_limit_window_sec,
+        );
+        let dispatcher = AntigravityDispatcher::new(cfg.agentapi_bin.clone(), cfg.project_id.clone());
+        Ok(Self {
+            cfg,
+            db,
+            telegram,
+            dispatcher,
+            verbose,
+        })
+    }
+}
+
+impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
+    pub fn new(cfg: BaldricConfig, telegram: T, dispatcher: D, verbose: bool) -> Result<Self> {
+        let db = BaldricDB::open(cfg.paths().db_file())?;
+        init_state(&cfg, &db)?;
+        Ok(Self {
+            cfg,
+            db,
+            telegram,
+            dispatcher,
+            verbose,
+        })
+    }
+
+    fn log_info(&self, msg: &str) {
+        if self.verbose {
+            eprintln!("[baldricd] {msg}");
+        }
+    }
+
+    fn enqueue_outbox_in_thread(
+        &self,
+        text: &str,
+        kind: &str,
+        task_slug: Option<&str>,
+        dedup_key: Option<&str>,
+        thread_id: Option<i64>,
+    ) -> Result<Option<i64>> {
+        let meta = thread_id.map(|tid| json!({"thread_id": tid}));
+        self.db
+            .enqueue_outbox(text, kind, task_slug, dedup_key, meta.as_ref())
+    }
+
+    // --- Step 1: Telegram Intake + Tier-0 Commands ---
+
+    pub fn poll_telegram(&mut self, timeout_override: Option<u64>) -> Result<usize> {
+        if !self.telegram.enabled() {
+            return Ok(0);
+        }
+        let offset: i64 = self
+            .db
+            .get_kv_or("telegram_offset", "0")?
+            .parse()
+            .unwrap_or(0);
+        let updates = match self.telegram.get_updates(offset, timeout_override) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("[baldricd] Telegram getUpdates error: {e}");
+                return Ok(0);
+            }
+        };
+
+        let mut ingested = 0;
+        let mut max_uid = offset - 1;
+        for upd in updates {
+            let uid = upd.get("update_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if uid > max_uid {
+                max_uid = uid;
+            }
+            if let Some(cb) = upd.get("callback_query").filter(|v| !v.is_null()) {
+                ingested += self.handle_callback_query(uid, cb)?;
+                continue;
+            }
+            let Some(msg) = upd.get("message").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let chat_id = msg.pointer("/chat/id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if chat_id != self.cfg.telegram_allowed_chat_id {
+                continue;
+            }
+            let text = msg
+                .get("text")
+                .or_else(|| msg.get("caption"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                continue;
+            }
+            ingested += self.handle_telegram_text(uid, text, msg)?;
+        }
+
+        if max_uid >= offset {
+            self.db.set_kv("telegram_offset", &(max_uid + 1).to_string())?;
+        }
+        Ok(ingested)
+    }
+
+    pub fn handle_callback_query(&mut self, update_id: i64, cb: &Value) -> Result<usize> {
+        let chat_id = cb
+            .pointer("/message/chat/id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if chat_id != self.cfg.telegram_allowed_chat_id {
+            return Ok(0);
+        }
+        let data = cb.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let cb_id = cb.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let thread_id = cb
+            .pointer("/message/message_thread_id")
+            .and_then(|v| v.as_i64());
+
+        if let Some((action, raw_ref)) = data.split_once(':') {
+            if matches!(action, "approve" | "reject" | "approve_ob" | "reject_ob") {
+                let approved = matches!(action, "approve" | "approve_ob");
+                let slug = if matches!(action, "approve_ob" | "reject_ob") {
+                    let ob_id = raw_ref.trim().parse::<i64>().ok();
+                    let resolved = ob_id
+                        .and_then(|id| self.db.get_outbox_item(id).ok().flatten())
+                        .and_then(|ob| ob.task_slug);
+                    match resolved {
+                        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                        _ => {
+                            self.telegram
+                                .answer_callback_query(cb_id, "Approval item not found");
+                            return Ok(0);
+                        }
+                    }
+                } else {
+                    raw_ref.trim().to_string()
+                };
+                self.telegram.answer_callback_query(
+                    cb_id,
+                    &format!("{} {slug}", if approved { "Approved" } else { "Rejected" }),
+                );
+                return self.enqueue_approval(
+                    &format!("tg_cb:{update_id}"),
+                    &slug,
+                    approved,
+                    "",
+                    thread_id,
+                );
+            }
+        }
+        Ok(0)
+    }
+
+    fn handle_telegram_text(&mut self, update_id: i64, text: &str, raw_msg: &Value) -> Result<usize> {
+        let lower = text.to_lowercase();
+        let cmd_dedup = format!("cmd:{update_id}");
+        let thread_id = raw_msg.get("message_thread_id").and_then(|v| v.as_i64());
+        let first_tok = text.split_whitespace().next().unwrap_or("");
+        let cmd_word = first_tok
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        let has_args = text.split_whitespace().nth(1).is_some();
+
+        if !has_args && (cmd_word == "/brief" || cmd_word == "/digest") {
+            let brief = fs::read_to_string(self.cfg.paths().brief_file())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "No brief yet.".into());
+            self.enqueue_outbox_in_thread(&brief, "digest", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/tasks" {
+            let s = self.format_tasks_summary()?;
+            self.enqueue_outbox_in_thread(&s, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/status" {
+            let s = self.format_status_summary()?;
+            self.enqueue_outbox_in_thread(&s, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/threads" {
+            let threads = self.db.list_telegram_threads()?;
+            let reply = if threads.is_empty() {
+                "No bound threads yet.\nCreate one with `/thread <repo|topic>` or bind an existing thread with `/bind <repo|topic>`.".into()
+            } else {
+                let mut lines = vec!["**Bound Telegram Threads**".to_string()];
+                for th in threads {
+                    let target = if th.kind == "repo" && !th.repo_name.is_empty() {
+                        let cid_short: String = th.conversation_id.chars().take(8).collect();
+                        if cid_short.is_empty() {
+                            format!("repo `{}` (new conv)", th.repo_name)
+                        } else {
+                            format!("repo `{}` (conv `{cid_short}`)", th.repo_name)
+                        }
+                    } else if th.kind == "topic" && !th.topic_slug.is_empty() {
+                        format!("topic `topics/{}.md`", th.topic_slug)
+                    } else {
+                        th.kind.clone()
+                    };
+                    lines.push(format!(
+                        "- **{}** (`#{}`) → {}",
+                        th.title, th.thread_id, target
+                    ));
+                }
+                lines.join("\n")
+            };
+            self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/help" {
+            let help = "**baldric commands**\n\
+- `/brief` — latest cached daily brief (0 tokens)\n\
+- `/brief-now` — generate & send a fresh daily brief\n\
+- `/review` — generate a lightweight weekly project & memory review\n\
+- `/ledger` — prioritized action ledger (0 tokens)\n\
+- `/done <L-001> [note]` — mark ledger item done (0 tokens)\n\
+- `/dismiss <L-001> [note]` — dismiss ledger item (0 tokens)\n\
+- `/snooze <L-001> <2h|1d|3d> [reason]` — snooze item (0 tokens)\n\
+- `/p0 <L-001>` .. `/p3 <L-001>` — reprioritize item (0 tokens)\n\
+- `/projects` — active ~/code projects & Antigravity threads (0 tokens)\n\
+- `/threads` — list bound Telegram threads (0 tokens)\n\
+- `/thread <repo|topic:slug|name>` — create a Telegram thread (binds repo if tracked, else binds memory topic)\n\
+- `/bind <repo|topic:slug|name>` / `/unbind` — bind or unbind current thread (0 tokens)\n\
+- `/repo <name> [--new] <ask>` — send an instruction to another repo's workspace\n\
+- `/tasks` — active tasks (0 tokens)\n\
+- `/status` — daemon, ledger, queue & memory health (0 tokens)\n\
+- `/ingest` — run ingestion & prioritization pass\n\
+- `/dream` — trigger a memory consolidation pass\n\
+- `/medium <ask>` (or `/neon <ask>`) — dispatch directly to Neon Medium worker\n\
+- `/high <ask>` — dispatch directly to Neon High worker\n\
+- `/approve <slug> [note]` / `/reject <slug> [note]` — resolve blocked task\n\
+- Repo threads auto-route to that repo; topic threads preload & consolidate into `topics/<slug>.md`; any other message → Intake (`flash`)";
+            self.enqueue_outbox_in_thread(help, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/ledger" {
+            ledger_maintenance(&self.cfg.paths(), &self.db, None)?;
+            let txt = format_ledger_telegram(&self.db, 20)?;
+            self.enqueue_outbox_in_thread(&txt, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/projects" {
+            let tracked = self
+                .db
+                .list_project_states(Some(&["active", "paused"]), false, 20)?;
+            let text_out = if !tracked.is_empty() {
+                format_tracked_projects_telegram(&tracked)
+            } else {
+                let projs = scan_code_projects(
+                    &self.cfg.project_roots,
+                    self.cfg.project_lookback_days,
+                    self.cfg.project_max_items,
+                    &self.cfg.project_ignore_names,
+                    None,
+                );
+                let convs = scan_antigravity_conversations(
+                    Some(&self.dispatcher),
+                    self.cfg.conversation_decay_days,
+                    self.cfg.project_max_items,
+                    None,
+                );
+                format_projects_telegram(&projs, &convs)
+            };
+            self.enqueue_outbox_in_thread(&text_out, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if cmd_word == "/thread" && has_args {
+            let arg = text
+                .split_once(char::is_whitespace)
+                .map(|x| x.1.trim())
+                .unwrap_or("");
+            if !arg.is_empty() {
+                let (force_topic, clean_arg) = if let Some(rest) = arg.strip_prefix("topic:") {
+                    (true, rest.trim())
+                } else {
+                    (false, arg)
+                };
+                let resolved = if force_topic {
+                    None
+                } else {
+                    self.db.resolve_repo_target(clean_arg)?
+                };
+                let (title, kind, repo_name, topic_slug, project_id, conv_id) = match resolved {
+                    Some((cname, pid, cid)) => (
+                        cname.clone(),
+                        "repo",
+                        cname,
+                        String::new(),
+                        pid,
+                        cid,
+                    ),
+                    None => {
+                        let slug = ensure_topic_exists(
+                            &self.cfg.paths(),
+                            &self.db,
+                            clean_arg,
+                            clean_arg,
+                            self.cfg.max_topic_lines,
+                        )?;
+                        (
+                            clean_arg.to_string(),
+                            "topic",
+                            String::new(),
+                            slug,
+                            String::new(),
+                            String::new(),
+                        )
+                    }
+                };
+                match self.telegram.create_forum_topic(&title) {
+                    Ok(new_tid) => {
+                        self.db.upsert_telegram_thread(
+                            new_tid,
+                            &title,
+                            kind,
+                            &repo_name,
+                            &topic_slug,
+                            &project_id,
+                            &conv_id,
+                            "",
+                        )?;
+                        let greeting = if kind == "repo" {
+                            let cid_note = if conv_id.is_empty() {
+                                "will open a new workspace conversation".to_string()
+                            } else {
+                                format!("continuing conv `{}`", &conv_id[..8.min(conv_id.len())])
+                            };
+                            format!(
+                                "Thread bound to repo **`{repo_name}`** ({cid_note}).\nSend messages here to work directly in `{repo_name}`, or `/unbind` to switch back to Baldric Intake."
+                            )
+                        } else {
+                            format!(
+                                "Thread bound to topic **`topics/{topic_slug}.md`** (`#{new_tid}`).\nMessages here preload this topic in Intake and consolidate into it during nightly dreaming."
+                            )
+                        };
+                        self.enqueue_outbox_in_thread(
+                            &greeting,
+                            "message",
+                            None,
+                            Some(&format!("{cmd_dedup}:greet")),
+                            Some(new_tid),
+                        )?;
+                        if thread_id != Some(new_tid) {
+                            let confirm = if kind == "repo" {
+                                format!("Created thread **{title}** (`#{new_tid}`) bound to repo `{repo_name}`.")
+                            } else {
+                                format!("Created thread **{title}** (`#{new_tid}`) bound to topic `topics/{topic_slug}.md`.")
+                            };
+                            self.enqueue_outbox_in_thread(
+                                &confirm,
+                                "message",
+                                None,
+                                Some(&cmd_dedup),
+                                thread_id,
+                            )?;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "Could not create Telegram thread `{title}`: {e}\n_(Make sure Threaded Mode is enabled in @BotFather Mini App.)_"
+                        );
+                        self.enqueue_outbox_in_thread(
+                            &msg,
+                            "message",
+                            None,
+                            Some(&cmd_dedup),
+                            thread_id,
+                        )?;
+                    }
+                }
+                return Ok(0);
+            }
+        }
+
+        if cmd_word == "/bind" && has_args {
+            let raw_arg = text
+                .split_once(char::is_whitespace)
+                .map(|x| x.1.trim())
+                .unwrap_or("");
+            let reply = match thread_id {
+                None => "Run `/bind <repo|topic>` inside a Telegram thread, or use `/thread <repo|topic>` to create one.".into(),
+                Some(tid) => {
+                    let (force_topic, clean_arg) = if let Some(rest) = raw_arg.strip_prefix("topic:") {
+                        (true, rest.trim())
+                    } else {
+                        (false, raw_arg)
+                    };
+                    let repo_match = if force_topic {
+                        None
+                    } else {
+                        self.db.resolve_repo_target(clean_arg)?
+                    };
+                    match repo_match {
+                        Some((cname, pid, cid)) => {
+                            self.db.upsert_telegram_thread(
+                                tid,
+                                &cname,
+                                "repo",
+                                &cname,
+                                "",
+                                &pid,
+                                &cid,
+                                "",
+                            )?;
+                            let cid_note = if cid.is_empty() {
+                                "no prior conv yet".to_string()
+                            } else {
+                                format!("conv `{}`", &cid[..8.min(cid.len())])
+                            };
+                            format!(
+                                "Bound this thread (`#{tid}`) to repo **`{cname}`** ({cid_note}). Messages here now auto-route to `{cname}`."
+                            )
+                        }
+                        None => {
+                            let slug = ensure_topic_exists(
+                                &self.cfg.paths(),
+                                &self.db,
+                                clean_arg,
+                                clean_arg,
+                                self.cfg.max_topic_lines,
+                            )?;
+                            self.db.upsert_telegram_thread(
+                                tid,
+                                clean_arg,
+                                "topic",
+                                "",
+                                &slug,
+                                "",
+                                "",
+                                "",
+                            )?;
+                            format!(
+                                "Bound this thread (`#{tid}`) to memory topic **`topics/{slug}.md`**. Messages here preload this topic and consolidate into it during dreaming."
+                            )
+                        }
+                    }
+                }
+            };
+            self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/unbind" {
+            let reply = match thread_id {
+                None => "Run `/unbind` inside a bound Telegram thread.".into(),
+                Some(tid) => {
+                    if self.db.delete_telegram_thread(tid)? {
+                        format!("Unbound thread `#{tid}`. Messages here now go to normal Baldric Intake.")
+                    } else {
+                        format!("Thread `#{tid}` was not bound to any repo.")
+                    }
+                }
+            };
+            self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
+        if cmd_word == "/repo" && has_args {
+            let rest = text
+                .split_once(char::is_whitespace)
+                .map(|x| x.1.trim())
+                .unwrap_or("");
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let repo_arg = parts.next().unwrap_or("").trim();
+            let mut ask_part = parts.next().unwrap_or("").trim();
+            let mut force_new = false;
+            if let Some(after_new) = ask_part.strip_prefix("--new") {
+                if after_new.is_empty() || after_new.starts_with(char::is_whitespace) {
+                    force_new = true;
+                    ask_part = after_new.trim();
+                }
+            }
+            if !repo_arg.is_empty() && !ask_part.is_empty() {
+                let tier = detect_complexity_hint(ask_part).unwrap_or("medium");
+                let model = self.cfg.model_for_complexity(tier);
+                let mut payload = json!({
+                    "repo_name": repo_arg,
+                    "text": ask_part,
+                    "force_new": force_new,
+                    "model": model,
+                });
+                if let Some(tid) = thread_id {
+                    payload["thread_id"] = json!(tid);
+                }
+                let eid = self.db.enqueue_event(
+                    "telegram",
+                    "repo_dispatch",
+                    &payload,
+                    Some(&format!("tg:{update_id}")),
+                    Some(repo_arg),
+                    None,
+                    6,
+                )?;
+                if eid.is_some() {
+                    let mode_txt = if force_new { "new conversation" } else { "active conversation" };
+                    self.enqueue_outbox_in_thread(
+                        &format!("Routing to **`{repo_arg}`** ({mode_txt}, `{model}`)..."),
+                        "message",
+                        None,
+                        Some(&cmd_dedup),
+                        thread_id,
+                    )?;
+                    return Ok(1);
+                }
+                return Ok(0);
+            } else {
+                self.enqueue_outbox_in_thread(
+                    "Usage: `/repo <name> [--new] <instruction>`",
+                    "message",
+                    None,
+                    Some(&cmd_dedup),
+                    thread_id,
+                )?;
+                return Ok(0);
+            }
+        }
+
+        if lower.starts_with("/done ") || lower.starts_with("/dismiss ") {
+            let parts: Vec<&str> = text.splitn(3, char::is_whitespace).collect();
+            let cmd_name = parts[0].to_lowercase();
+            let lid = parts.get(1).map(|s| s.trim()).unwrap_or("");
+            let note = parts.get(2).map(|s| s.trim()).unwrap_or("");
+            let new_status = if cmd_name == "/done" {
+                "done"
+            } else {
+                "dismissed"
+            };
+            if !lid.is_empty() {
+                let reason = if note.is_empty() {
+                    format!("user {cmd_name} via Telegram")
+                } else {
+                    note.to_string()
+                };
+                let reply = match self.db.update_ledger_item(
+                    lid,
+                    &LedgerUpdate {
+                        status: Some(new_status),
+                        reason: &reason,
+                        actor: "user",
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(upd) => {
+                        render_ledger_markdown(&self.cfg.paths(), &self.db)?;
+                        format!("Marked `{}` ({}) as **{new_status}**.", upd.id, upd.title)
+                    }
+                    Err(_) => format!("Ledger item `{lid}` not found."),
+                };
+                self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+                return Ok(0);
+            }
+        }
+
+        if lower.starts_with("/snooze ") {
+            let parts: Vec<&str> = text.splitn(4, char::is_whitespace).collect();
+            if parts.len() >= 3 {
+                let lid = parts[1].trim();
+                let dur_spec = parts[2].trim();
+                let note = parts.get(3).map(|s| s.trim()).unwrap_or("");
+                let reply = match parse_duration(dur_spec) {
+                    Ok(delta) => {
+                        let until = format_iso(utc_now() + delta);
+                        let reason = if note.is_empty() {
+                            format!("snoozed {dur_spec} via Telegram")
+                        } else {
+                            note.to_string()
+                        };
+                        match self.db.update_ledger_item(
+                            lid,
+                            &LedgerUpdate {
+                                status: Some("snoozed"),
+                                snooze_until: Some(&until),
+                                reason: &reason,
+                                actor: "user",
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok(upd) => {
+                                render_ledger_markdown(&self.cfg.paths(), &self.db)?;
+                                format!("Snoozed `{}` ({}) until `{until}`.", upd.id, upd.title)
+                            }
+                            Err(e) => format!("Could not snooze `{lid}`: {e}"),
+                        }
+                    }
+                    Err(e) => format!("Could not snooze `{lid}`: {e}"),
+                };
+                self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+                return Ok(0);
+            }
+        }
+
+        if ["/p0 ", "/p1 ", "/p2 ", "/p3 "]
+            .iter()
+            .any(|p| lower.starts_with(p))
+        {
+            let parts: Vec<&str> = text.splitn(3, char::is_whitespace).collect();
+            let prio: i64 = parts[0][2..3].parse().unwrap_or(2);
+            let lid = parts.get(1).map(|s| s.trim()).unwrap_or("");
+            let note = parts.get(2).map(|s| s.trim()).unwrap_or("");
+            if !lid.is_empty() {
+                let reason = if note.is_empty() {
+                    format!("reprioritized to P{prio} via Telegram")
+                } else {
+                    note.to_string()
+                };
+                let reply = match self.db.update_ledger_item(
+                    lid,
+                    &LedgerUpdate {
+                        priority: Some(prio),
+                        reason: &reason,
+                        actor: "user",
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(upd) => {
+                        render_ledger_markdown(&self.cfg.paths(), &self.db)?;
+                        format!("Set `{}` ({}) to **P{prio}**.", upd.id, upd.title)
+                    }
+                    Err(_) => format!("Ledger item `{lid}` not found."),
+                };
+                self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+                return Ok(0);
+            }
+        }
+
+        if !has_args && cmd_word == "/ingest" {
+            let eid = self.db.enqueue_event(
+                "telegram",
+                "ingest_trigger",
+                &json!({"reason": "manual /ingest command", "manual": true}),
+                Some(&format!("tg:{update_id}")),
+                None,
+                None,
+                0,
+            )?;
+            if eid.is_some() {
+                self.enqueue_outbox_in_thread(
+                    "Queued an ingestion pass.",
+                    "message",
+                    None,
+                    Some(&cmd_dedup),
+                    thread_id,
+                )?;
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/brief-now" {
+            let eid = self.db.enqueue_event(
+                "telegram",
+                "brief_trigger",
+                &json!({"reason": "manual /brief-now command", "manual": true}),
+                Some(&format!("tg:{update_id}")),
+                None,
+                None,
+                0,
+            )?;
+            if eid.is_some() {
+                self.enqueue_outbox_in_thread(
+                    "Generating a fresh brief now...",
+                    "message",
+                    None,
+                    Some(&cmd_dedup),
+                    thread_id,
+                )?;
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/review" {
+            let mut pl = json!({"reason": "manual /review command", "manual": true});
+            if let Some(tid) = thread_id {
+                pl["thread_id"] = json!(tid);
+            }
+            let eid = self.db.enqueue_event(
+                "telegram",
+                "review_trigger",
+                &pl,
+                Some(&format!("tg:{update_id}")),
+                None,
+                None,
+                0,
+            )?;
+            if eid.is_some() {
+                self.enqueue_outbox_in_thread(
+                    "Generating your weekly review now...",
+                    "message",
+                    None,
+                    Some(&cmd_dedup),
+                    thread_id,
+                )?;
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+
+        if !has_args && cmd_word == "/dream" {
+            let eid = self.db.enqueue_event(
+                "telegram",
+                "dream_trigger",
+                &json!({"reason": "manual /dream command", "manual": true}),
+                Some(&format!("tg:{update_id}")),
+                None,
+                None,
+                0,
+            )?;
+            if eid.is_some() {
+                self.enqueue_outbox_in_thread(
+                    "Queued a consolidation/dream pass (will run once active workers are idle).",
+                    "message",
+                    None,
+                    Some(&cmd_dedup),
+                    thread_id,
+                )?;
+                return Ok(1);
+            }
+            return Ok(0);
+        }
+
+        if lower.starts_with("/medium ") || lower.starts_with("/neon ") || lower.starts_with("/high ") {
+            let parts: Vec<&str> = text.splitn(2, char::is_whitespace).collect();
+            let cmd_w = parts[0].to_lowercase();
+            let ask = parts.get(1).map(|s| s.trim()).unwrap_or("");
+            if !ask.is_empty() {
+                let complexity = if cmd_w == "/high" {
+                    "complex"
+                } else {
+                    "medium"
+                };
+                let model_tier = self.cfg.model_for_complexity(complexity);
+                let title: String = ask.lines().next().unwrap_or(ask).chars().take(80).collect();
+                let body = format!("# {title}\n\n## Goal\n{ask}\n");
+                let doc = create_task(
+                    &self.cfg.paths(),
+                    &CreateTaskOpts {
+                        title: &title,
+                        body: &body,
+                        slug: None,
+                        complexity,
+                        model_tier: &model_tier,
+                        waiting_on: "",
+                        next_check: "",
+                        verification_steps: Vec::new(),
+                    },
+                )?;
+                let mut dpayload = json!({"task_slug": doc.slug, "model": model_tier, "direct_ask": true});
+                if let Some(tid) = thread_id {
+                    dpayload["thread_id"] = json!(tid);
+                }
+                let eid = self.db.enqueue_event(
+                    "telegram",
+                    "task_dispatch",
+                    &dpayload,
+                    Some(&format!("tg:{update_id}")),
+                    Some(&doc.slug),
+                    None,
+                    5,
+                )?;
+                if eid.is_some() {
+                    self.enqueue_outbox_in_thread(
+                        &format!(
+                            "Dispatched `{}` directly to **{complexity}** (`{model_tier}`).",
+                            doc.slug
+                        ),
+                        "message",
+                        None,
+                        Some(&cmd_dedup),
+                        thread_id,
+                    )?;
+                    return Ok(1);
+                }
+                return Ok(0);
+            }
+        }
+
+        if lower.starts_with("/approve ") || lower.starts_with("/reject ") {
+            let parts: Vec<&str> = text.splitn(3, char::is_whitespace).collect();
+            let approved = parts[0].to_lowercase() == "/approve";
+            let slug = parts.get(1).map(|s| s.trim()).unwrap_or("");
+            let note = parts.get(2).map(|s| s.trim()).unwrap_or("");
+            if !slug.is_empty() {
+                return self.enqueue_approval(
+                    &format!("tg:{update_id}"),
+                    slug,
+                    approved,
+                    note,
+                    thread_id,
+                );
+            }
+        }
+
+        // Auto-route repo-bound threads directly to that repo; tag topic-bound threads with topic_slug
+        let mut bound_topic_slug: Option<String> = None;
+        if let Some(tid) = thread_id {
+            if let Some(th) = self.db.get_telegram_thread(tid)? {
+                if th.kind == "repo" && !th.repo_name.is_empty() {
+                    let model = if let Some(hint) = detect_complexity_hint(text) {
+                        self.cfg.model_for_complexity(hint)
+                    } else if !th.model_override.is_empty() {
+                        th.model_override.clone()
+                    } else {
+                        self.cfg.model_for_complexity("medium")
+                    };
+                    let payload = json!({
+                        "repo_name": th.repo_name,
+                        "text": text,
+                        "force_new": false,
+                        "model": model,
+                        "thread_id": tid,
+                        "message_id": raw_msg.get("message_id"),
+                    });
+                    let eid = self.db.enqueue_event(
+                        "telegram",
+                        "repo_dispatch",
+                        &payload,
+                        Some(&format!("tg:{update_id}")),
+                        Some(&th.repo_name),
+                        None,
+                        6,
+                    )?;
+                    return Ok(usize::from(eid.is_some()));
+                } else if th.kind == "topic" && !th.topic_slug.is_empty() {
+                    bound_topic_slug = Some(slugify(&th.topic_slug));
+                }
+            }
+        }
+
+        let mut payload = json!({
+            "text": text,
+            "message_id": raw_msg.get("message_id"),
+            "date": raw_msg.get("date"),
+        });
+        if let Some(tid) = thread_id {
+            payload["thread_id"] = json!(tid);
+        }
+        if let Some(tslug) = bound_topic_slug {
+            payload["topic_slug"] = Value::String(tslug);
+        }
+        if let Some(hint) = detect_complexity_hint(text) {
+            payload["requested_complexity"] = Value::String(hint.to_string());
+        }
+        let fwd = extract_forward_origin(raw_msg);
+        if !fwd.is_empty() {
+            payload["forwarded_from"] = Value::String(fwd);
+        }
+
+        let eid = self.db.enqueue_event(
+            "telegram",
+            "user_message",
+            &payload,
+            Some(&format!("tg:{update_id}")),
+            None,
+            None,
+            0,
+        )?;
+        Ok(usize::from(eid.is_some()))
+    }
+
+    fn enqueue_approval(
+        &mut self,
+        external_id: &str,
+        slug: &str,
+        approved: bool,
+        note: &str,
+        thread_id: Option<i64>,
+    ) -> Result<usize> {
+        let task_path = resolve_task_path(&self.cfg.paths(), slug);
+        let mut resolved_slug = slug.to_string();
+        let mut conv_id: Option<String> = None;
+
+        if task_path.exists() {
+            let doc = parse_task_file(&task_path)?;
+            resolved_slug = doc.slug.clone();
+            let cid = doc.meta_str("conversation_id");
+            if !cid.is_empty() {
+                conv_id = Some(cid);
+            }
+            let decision = if approved { "APPROVED" } else { "REJECTED" };
+            let waiting = if approved {
+                String::new()
+            } else {
+                format!("rejected: {}", if note.is_empty() { "user rejected" } else { note })
+            };
+            let append = if note.is_empty() {
+                format!("User {decision} via Telegram.")
+            } else {
+                format!("User {decision} via Telegram. Note: {note}")
+            };
+            let _ = update_task(
+                &self.cfg.paths(),
+                &resolved_slug,
+                &UpdateTaskOpts {
+                    status: Some(if approved { "in_progress" } else { "blocked" }),
+                    waiting_on: Some(&waiting),
+                    append_note: Some(&append),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut payload = json!({
+            "task_slug": resolved_slug,
+            "approved": approved,
+            "note": note,
+        });
+        if let Some(tid) = thread_id {
+            payload["thread_id"] = json!(tid);
+        }
+        let eid = self.db.enqueue_event(
+            "approval",
+            "approval_reply",
+            &payload,
+            Some(external_id),
+            Some(&resolved_slug),
+            conv_id.as_deref(),
+            10,
+        )?;
+        Ok(usize::from(eid.is_some()))
+    }
+
+    pub fn format_tasks_summary(&self) -> Result<String> {
+        let tasks = list_tasks(&self.cfg.paths(), false)?;
+        if tasks.is_empty() {
+            return Ok("No active tasks.".into());
+        }
+        let mut lines = vec!["**Active tasks**".to_string()];
+        for t in tasks.iter().take(20) {
+            let w = t.meta_str("waiting_on");
+            let extra = if w.is_empty() {
+                String::new()
+            } else {
+                format!(" _(waiting: {w})_")
+            };
+            lines.push(format!(
+                "- `{}` [{}/{}] {}{}",
+                t.slug,
+                t.status(),
+                t.complexity(),
+                t.title(),
+                extra
+            ));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub fn format_status_summary(&self) -> Result<String> {
+        let pending_in = self.db.list_events(Some("pending"), 100)?.len();
+        let pending_out = self.db.list_pending_outbox(100)?.len();
+        let failed_out = self.db.list_failed_outbox(100)?.len();
+        let active = self.db.active_runs(None)?.len();
+        let timers = self.db.list_timers(true)?.len();
+        let open_ledger = self
+            .db
+            .list_ledger_items(Some(&["open", "in_progress", "waiting"]), false, 200)?
+            .len();
+        let health = audit_memory_health(&self.cfg.paths(), &self.cfg)?;
+        let mut outbox_line = format!("- Pending inbox: {pending_in} | Pending outbox: {pending_out}");
+        if failed_out > 0 {
+            outbox_line.push_str(&format!(" (**{failed_out} failed**)"));
+        }
+        Ok([
+            "**baldric status**".to_string(),
+            format!(
+                "- Action ledger: {open_ledger} active | Last ingest: `{}`",
+                self.db.get_kv_or("last_ingest_at", "never")?
+            ),
+            outbox_line,
+            format!("- Active runs: {active} | Active timers: {timers}"),
+            format!(
+                "- PREFERENCES.md: {}/{} lines",
+                health.preferences_lines, self.cfg.max_preferences_lines
+            ),
+            format!(
+                "- Indexed topics: {} | Over-cap: {}",
+                health.indexed_topics,
+                health.over_cap_topics.len()
+            ),
+            format!(
+                "- Last brief: `{}` | Last dreamed: `{}`",
+                self.db.get_kv_or("last_brief_at", "never")?,
+                self.db.get_kv_or("last_dreamed_at", "never")?
+            ),
+        ]
+        .join("\n"))
+    }
+
+    // --- Step 2: Queue Directory Ingestion ---
+
+    pub fn ingest_queue_dir(&self) -> Result<usize> {
+        let queue_dir = self.cfg.paths().queue_dir();
+        let processed_dir = self.cfg.paths().queue_processed_dir();
+        if !queue_dir.exists() {
+            return Ok(0);
+        }
+        fs::create_dir_all(&processed_dir)?;
+
+        let mut files: Vec<_> = fs::read_dir(&queue_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && !p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().starts_with('.'))
+                        .unwrap_or(true)
+                    && matches!(
+                        p.extension().and_then(|e| e.to_str()),
+                        Some("json" | "md" | "txt")
+                    )
+            })
+            .collect();
+        files.sort();
+
+        let mut count = 0;
+        for p in files {
+            let fname = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let raw = match fs::read_to_string(&p) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let (kind, payload, task_slug, priority) = if ext == "json" {
+                match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) if v.is_object() => {
+                        let k = v
+                            .get("kind")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("queue_trigger")
+                            .to_string();
+                        let pl = v.get("payload").cloned().unwrap_or_else(|| v.clone());
+                        let ts = v
+                            .get("task_slug")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string);
+                        let pr = v.get("priority").and_then(|x| x.as_i64()).unwrap_or(0);
+                        (k, pl, ts, pr)
+                    }
+                    _ => (
+                        "queue_trigger".into(),
+                        json!({"text": raw.trim(), "file": fname}),
+                        None,
+                        0,
+                    ),
+                }
+            } else {
+                (
+                    "queue_trigger".into(),
+                    json!({"text": raw.trim(), "file": fname}),
+                    None,
+                    0,
+                )
+            };
+
+            let eid = self.db.enqueue_event(
+                "queue",
+                &kind,
+                &payload,
+                Some(&format!("queue:{fname}")),
+                task_slug.as_deref(),
+                None,
+                priority,
+            )?;
+            let dest = processed_dir.join(format!("{}-{fname}", utc_now_iso().replace(':', "")));
+            let _ = fs::rename(&p, &dest);
+            if eid.is_some() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    // --- Step 3: Timers ---
+
+    pub fn tick_timers(&self) -> Result<usize> {
+        let fired = self.db.fire_due_timers(None)?;
+        Ok(fired.len())
+    }
+
+    // --- Step 4: Run Reconciliation ---
+
+    pub fn reconcile_runs(&self) -> Result<usize> {
+        let mut finished = 0;
+        for run in self.db.active_runs(None)? {
+            if let Some(cid) = run.conversation_id.as_deref().filter(|s| !s.is_empty()) {
+                if self.dispatcher.get_run_state(cid).as_deref() == Some("RUN_STATE_IDLE") {
+                    self.db
+                        .finish_run(&run.id, "done", "reconciled idle via ConversationService")?;
+                    if run.role == "repo_worker" {
+                        self.harvest_repo_worker_report(&run.id, cid, run.task_slug.as_deref())?;
+                    }
+                    finished += 1;
+                }
+            }
+        }
+        let expired = self.db.expire_stale_runs(self.cfg.run_timeout_sec)?;
+        finished += expired.len();
+        Ok(finished)
+    }
+
+    fn harvest_repo_worker_report(
+        &self,
+        run_id: &str,
+        conversation_id: &str,
+        fallback_repo: Option<&str>,
+    ) -> Result<()> {
+        let meta_key = format!("repo_run:{run_id}");
+        let meta: Value = self
+            .db
+            .get_kv(&meta_key)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| json!({}));
+
+        let repo_name = meta
+            .get("repo_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or(fallback_repo)
+            .unwrap_or("repo");
+        let prev_step = meta.get("prev_step").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let thread_id = meta.get("thread_id").and_then(|v| v.as_i64());
+        let ask = meta.get("ask").and_then(|v| v.as_str()).unwrap_or("");
+
+        let (_new_step, reply_text) = extract_latest_assistant_reply(
+            &self.cfg.brain_dir,
+            conversation_id,
+            prev_step,
+            2000,
+        );
+        let report_body = if reply_text.trim().is_empty() {
+            format!(
+                "Conversation in `{repo_name}` (`{}`) reached idle, but no new assistant reply text was found in transcript.jsonl.",
+                &conversation_id[..8.min(conversation_id.len())]
+            )
+        } else {
+            reply_text
+        };
+
+        let mut payload = json!({
+            "repo_name": repo_name,
+            "task_slug": repo_name,
+            "worker_status": "done",
+            "conversation_id": conversation_id,
+            "ask": ask,
+            "text": report_body,
+        });
+        if let Some(tid) = thread_id {
+            payload["thread_id"] = json!(tid);
+        }
+
+        self.db.enqueue_event(
+            "repo_worker",
+            "worker_report",
+            &payload,
+            Some(&format!("repo_report:{run_id}")),
+            Some(repo_name),
+            Some(conversation_id),
+            8,
+        )?;
+        Ok(())
+    }
+
+    // --- Step 5: Smart Single-Worker Dispatch ---
+
+    pub fn dispatch_next(&mut self) -> Result<Option<String>> {
+        let active = self.db.active_runs(None)?;
+        let active_roles: HashSet<String> = active.iter().map(|r| r.role.clone()).collect();
+        let active_slugs: HashSet<String> = active
+            .iter()
+            .filter_map(|r| r.task_slug.clone())
+            .collect();
+
+        if active_roles.contains("dreamer") || is_locked(&self.cfg.paths().locks_dir(), "dreamer") {
+            return Ok(None);
+        }
+
+        let pending = self.db.list_events(Some("pending"), 20)?;
+
+        // Priority A: Task-targeted worker dispatch / approval reply
+        for ev in &pending {
+            if !matches!(ev.kind.as_str(), "approval_reply" | "task_dispatch") {
+                continue;
+            }
+            let slug = ev
+                .task_slug
+                .as_deref()
+                .or_else(|| ev.payload.get("task_slug").and_then(|v| v.as_str()));
+            let Some(s) = slug.filter(|x| !x.is_empty()) else {
+                continue;
+            };
+            if active_slugs.contains(s) {
+                continue;
+            }
+            return self.dispatch_worker_event(ev, s);
+        }
+
+        // Priority A2: Cross-repo workspace delegation (serialized per repo_name)
+        for ev in &pending {
+            if ev.kind != "repo_dispatch" {
+                continue;
+            }
+            let repo = ev
+                .task_slug
+                .as_deref()
+                .or_else(|| ev.payload.get("repo_name").and_then(|v| v.as_str()));
+            let Some(r) = repo.filter(|x| !x.is_empty()) else {
+                continue;
+            };
+            if active_slugs.contains(r) {
+                continue;
+            }
+            return self.dispatch_repo_event(ev, r);
+        }
+
+        // Priority B: Batched Intake (includes user_message, timer_followup, queue_trigger, worker_report)
+        let special = [
+            "dream_trigger",
+            "ingest_trigger",
+            "brief_trigger",
+            "review_trigger",
+            "approval_reply",
+            "task_dispatch",
+            "repo_dispatch",
+        ];
+        if !active_roles.contains("intake") {
+            let newest = self.db.pending_event_age_sec(true, &special)?;
+            let oldest = self.db.pending_event_age_sec(false, &special)?;
+            if let Some(n_age) = newest {
+                let d = self.cfg.debounce_sec;
+                if n_age >= d || oldest.map(|o| o >= (d * 3.0).max(1.0)).unwrap_or(false) {
+                    return self.dispatch_intake_batch(&special);
+                }
+            }
+        }
+
+        // Priority C: Periodic Ingestion
+        if !active_roles.contains("ingest") && pending.iter().any(|e| e.kind == "ingest_trigger") {
+            return self.dispatch_ingest();
+        }
+
+        // Priority D: Daily Brief
+        if !active_roles.contains("brief")
+            && !active_roles.contains("ingest")
+            && pending.iter().any(|e| e.kind == "brief_trigger")
+        {
+            return self.dispatch_brief();
+        }
+
+        // Priority D2: Weekly Review
+        if !active_roles.contains("review")
+            && !active_roles.contains("ingest")
+            && pending.iter().any(|e| e.kind == "review_trigger")
+        {
+            return self.dispatch_weekly_review();
+        }
+
+        // Priority E: Serialized Dreamer (only when ZERO runs active)
+        if active.is_empty() && pending.iter().any(|e| e.kind == "dream_trigger") {
+            return self.dispatch_dreamer();
+        }
+
+        Ok(None)
+    }
+
+    fn dispatch_worker_event(&mut self, ev: &Event, initial_slug: &str) -> Result<Option<String>> {
+        let task_path = resolve_task_path(&self.cfg.paths(), initial_slug);
+        let mut task_slug = initial_slug.to_string();
+        let mut complexity = "standard".to_string();
+        let mut conv_id = ev.conversation_id.clone().unwrap_or_default();
+        let mut model_override = ev
+            .payload
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        if task_path.exists() {
+            let doc = parse_task_file(&task_path)?;
+            task_slug = doc.slug.clone();
+            complexity = doc.complexity();
+            if conv_id.is_empty() {
+                conv_id = doc.meta_str("conversation_id");
+            }
+            if model_override.is_none() {
+                let mt = doc.meta_str("model_tier");
+                if !mt.is_empty() {
+                    model_override = Some(mt);
+                }
+            }
+        }
+
+        let model = model_override.unwrap_or_else(|| self.cfg.model_for_complexity(&complexity));
+        let run_id = self.db.start_run(
+            "worker",
+            &model,
+            Some(&task_slug),
+            if conv_id.is_empty() { None } else { Some(&conv_id) },
+            None,
+        )?;
+        let claimed = self
+            .db
+            .claim_pending_events(&run_id, Some(&[ev.kind.as_str()]), &[], 1)?;
+        if claimed.is_empty() {
+            self.db.finish_run(&run_id, "done", "no event claimed")?;
+            return Ok(None);
+        }
+
+        let prompt = build_worker_prompt(&self.cfg, &self.db, &run_id, &task_slug, Some(&claimed[0]));
+        let force_new = ev
+            .payload
+            .get("force_new_conversation")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut res = if !conv_id.is_empty() && !force_new {
+            Some(
+                self.dispatcher
+                    .send_message(&conv_id, &prompt, &format!("Resume task {task_slug}")),
+            )
+        } else {
+            None
+        };
+        if res.as_ref().map(|r| !r.ok).unwrap_or(true) {
+            res = Some(self.dispatcher.new_conversation(
+                &prompt,
+                &model,
+                &format!("baldric worker: {task_slug}"),
+                &["baldric".into(), "worker".into(), task_slug.clone()],
+            ));
+        }
+
+        let res = res.unwrap();
+        if !res.ok {
+            self.db.requeue_run_events(&run_id)?;
+            let short_err: String = res.error.chars().take(240).collect();
+            self.db.finish_run(&run_id, "failed", &short_err)?;
+            return Ok(None);
+        }
+
+        if !res.conversation_id.is_empty() {
+            self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+            if task_path.exists() {
+                let _ = update_task(
+                    &self.cfg.paths(),
+                    &task_slug,
+                    &UpdateTaskOpts {
+                        status: Some("in_progress"),
+                        conversation_id: Some(&res.conversation_id),
+                        model_tier: Some(&model),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        self.log_info(&format!(
+            "Dispatched worker run={run_id} task={task_slug} model={model}"
+        ));
+        Ok(Some(run_id))
+    }
+
+    fn dispatch_repo_event(&mut self, ev: &Event, initial_repo: &str) -> Result<Option<String>> {
+        let ask = ev
+            .payload
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let force_new = ev
+            .payload
+            .get("force_new")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let thread_id = ev.payload.get("thread_id").and_then(|v| v.as_i64());
+        let model = ev
+            .payload
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.cfg.model_for_complexity("medium"));
+
+        let mut repo_name = initial_repo.to_string();
+        let mut project_id = String::new();
+        let mut conv_id = ev.conversation_id.clone().unwrap_or_default();
+
+        if let Some(tid) = thread_id {
+            if let Some(th) = self.db.get_telegram_thread(tid)? {
+                if th.kind == "repo" && th.repo_name.eq_ignore_ascii_case(initial_repo) {
+                    repo_name = th.repo_name;
+                    if !th.project_id.is_empty() {
+                        project_id = th.project_id;
+                    }
+                    if conv_id.is_empty() && !th.conversation_id.is_empty() {
+                        conv_id = th.conversation_id;
+                    }
+                }
+            }
+        }
+        if let Some((cname, pid, cid)) = self.db.resolve_repo_target(&repo_name)? {
+            repo_name = cname;
+            if project_id.is_empty() {
+                project_id = pid;
+            }
+            if conv_id.is_empty() {
+                conv_id = cid;
+            }
+        }
+
+        let run_id = self.db.start_run(
+            "repo_worker",
+            &model,
+            Some(&repo_name),
+            if conv_id.is_empty() { None } else { Some(&conv_id) },
+            None,
+        )?;
+        let claimed = self
+            .db
+            .claim_pending_events(&run_id, Some(&["repo_dispatch"]), &[], 1)?;
+        if claimed.is_empty() {
+            self.db.finish_run(&run_id, "done", "no repo event claimed")?;
+            return Ok(None);
+        }
+
+        if conv_id.is_empty() && project_id.is_empty() {
+            self.db
+                .finish_run(&run_id, "failed", "unknown repo target (no project_id or conv_id)")?;
+            let msg = format!(
+                "Could not dispatch to repo **`{repo_name}`** — no Antigravity workspace `project_id` or prior conversation found.\nOpen one conversation in `{repo_name}` and run `/ingest` so Baldric learns its workspace."
+            );
+            self.enqueue_outbox_in_thread(
+                &msg,
+                "message",
+                None,
+                Some(&format!("repo_err:{run_id}")),
+                thread_id,
+            )?;
+            return Ok(None);
+        }
+
+        let prompt = format!(
+            "[Forwarded via Baldric from Ruben on Telegram]\n\n{ask}\n\n\
+            (Work directly in this repository workspace and end with a concise summary of what you found or changed so Baldric can report back on Telegram.)"
+        );
+
+        let mut prev_step: i64 = -1;
+        let res = if !force_new && !conv_id.is_empty() {
+            let (cur_step, _) =
+                extract_latest_assistant_reply(&self.cfg.brain_dir, &conv_id, -1, 100);
+            prev_step = cur_step;
+            let first = self.dispatcher.send_message_as_user(
+                &conv_id,
+                &prompt,
+                Some(&model),
+                &format!("baldric -> {repo_name}"),
+            );
+            if first.ok {
+                first
+            } else if !project_id.is_empty() {
+                prev_step = -1;
+                self.dispatcher.new_conversation_in_project(
+                    &prompt,
+                    &model,
+                    &format!("baldric repo: {repo_name}"),
+                    &["baldric".into(), "repo".into(), repo_name.clone()],
+                    Some(&project_id),
+                )
+            } else {
+                first
+            }
+        } else if !project_id.is_empty() {
+            self.dispatcher.new_conversation_in_project(
+                &prompt,
+                &model,
+                &format!("baldric repo: {repo_name}"),
+                &["baldric".into(), "repo".into(), repo_name.clone()],
+                Some(&project_id),
+            )
+        } else {
+            self.dispatcher.send_message_as_user(
+                &conv_id,
+                &prompt,
+                Some(&model),
+                &format!("baldric -> {repo_name}"),
+            )
+        };
+
+        if !res.ok {
+            let short_err: String = res.error.chars().take(240).collect();
+            self.db.finish_run(&run_id, "failed", &short_err)?;
+            let msg = format!("Failed to dispatch to **`{repo_name}`**: `{short_err}`");
+            self.enqueue_outbox_in_thread(
+                &msg,
+                "message",
+                None,
+                Some(&format!("repo_err:{run_id}")),
+                thread_id,
+            )?;
+            return Ok(None);
+        }
+
+        let active_cid = if !res.conversation_id.is_empty() {
+            res.conversation_id.clone()
+        } else {
+            conv_id.clone()
+        };
+        if !active_cid.is_empty() {
+            self.db.attach_run_conversation(&run_id, &active_cid)?;
+            if let Some(tid) = thread_id {
+                if let Some(th) = self.db.get_telegram_thread(tid)? {
+                    if th.kind == "repo" && th.repo_name.eq_ignore_ascii_case(&repo_name) {
+                        let _ = self.db.upsert_telegram_thread(
+                            tid,
+                            &th.title,
+                            "repo",
+                            &repo_name,
+                            &th.topic_slug,
+                            &project_id,
+                            &active_cid,
+                            &th.model_override,
+                        );
+                    }
+                }
+            }
+            if active_cid != conv_id {
+                let title = format!("baldric repo: {repo_name}");
+                let _ = self.db.upsert_project_state(&ProjectStateUpdate {
+                    name: &repo_name,
+                    last_conv_id: Some(&active_cid),
+                    last_conv_title: Some(&title),
+                    ..Default::default()
+                });
+            }
+        }
+
+        let ask_preview: String = ask.chars().take(240).collect();
+        let meta = json!({
+            "repo_name": repo_name,
+            "thread_id": thread_id,
+            "conversation_id": active_cid,
+            "prev_step": prev_step,
+            "ask": ask_preview,
+        });
+        self.db
+            .set_kv(&format!("repo_run:{run_id}"), &meta.to_string())?;
+        self.log_info(&format!(
+            "Dispatched repo_worker run={run_id} repo={repo_name} conv={active_cid} model={model}"
+        ));
+        Ok(Some(run_id))
+    }
+
+    fn dispatch_intake_batch(&mut self, exclude_kinds: &[&str]) -> Result<Option<String>> {
+        let model = self
+            .cfg
+            .models
+            .get("intake")
+            .cloned()
+            .unwrap_or_else(|| "flash".into());
+        let run_id = self.db.start_run("intake", &model, None, None, None)?;
+        let events = self
+            .db
+            .claim_pending_events(&run_id, None, exclude_kinds, 30)?;
+        if events.is_empty() {
+            self.db.finish_run(&run_id, "done", "empty batch")?;
+            return Ok(None);
+        }
+
+        let prompt = build_intake_prompt(&self.cfg, &self.db, &run_id, &events);
+        let plural = if events.len() == 1 { "" } else { "s" };
+        let res = self.dispatcher.new_conversation(
+            &prompt,
+            &model,
+            &format!("baldric intake ({} event{plural})", events.len()),
+            &["baldric".into(), "intake".into()],
+        );
+        if !res.ok {
+            self.db.requeue_run_events(&run_id)?;
+            let short_err: String = res.error.chars().take(240).collect();
+            self.db.finish_run(&run_id, "failed", &short_err)?;
+            return Ok(None);
+        }
+        if !res.conversation_id.is_empty() {
+            self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+        }
+        self.log_info(&format!("Dispatched intake run={run_id} events={}", events.len()));
+        Ok(Some(run_id))
+    }
+
+    fn dispatch_dreamer(&mut self) -> Result<Option<String>> {
+        let model = self
+            .cfg
+            .models
+            .get("dreamer_merge")
+            .cloned()
+            .unwrap_or_else(|| "flash".into());
+        let run_id = self.db.start_run("dreamer", "tier0", None, None, None)?;
+        let events = self
+            .db
+            .claim_pending_events(&run_id, Some(&["dream_trigger"]), &[], 20)?;
+        if events.is_empty() {
+            self.db.finish_run(&run_id, "done", "no dream trigger")?;
+            return Ok(None);
+        }
+        let manual = events
+            .iter()
+            .any(|e| e.payload.get("manual").and_then(|v| v.as_bool()).unwrap_or(false));
+        let deltas = scan_dream_deltas(&self.cfg.paths(), &self.db, &self.cfg)?;
+        let has_work = !deltas.changed_tasks.is_empty()
+            || !deltas.done_to_archive.is_empty()
+            || !deltas.stalled_blocked.is_empty()
+            || !deltas.ledger_history_deltas.is_empty()
+            || !deltas.changed_projects.is_empty()
+            || !deltas.topic_thread_messages.is_empty()
+            || deltas.reported_changed
+            || !deltas.health.over_cap_topics.is_empty()
+            || !deltas.health.orphan_topics.is_empty()
+            || !deltas.health.dangling_index_entries.is_empty()
+            || deltas.health.preferences_over_cap;
+        if !manual && !has_work {
+            self.db.set_kv("last_dreamed_at", &utc_now_iso())?;
+            self.db.finish_run(
+                &run_id,
+                "done",
+                "no dream deltas since last_dreamed_at (0 tokens)",
+            )?;
+            return Ok(Some(run_id));
+        }
+
+        let prompt = build_dreamer_prompt(&self.cfg, &self.db, &run_id);
+        let res = self.dispatcher.new_conversation(
+            &prompt,
+            &model,
+            "baldric dreamer consolidation",
+            &["baldric".into(), "dreamer".into()],
+        );
+        if !res.ok {
+            self.db.requeue_run_events(&run_id)?;
+            let short_err: String = res.error.chars().take(240).collect();
+            self.db.finish_run(&run_id, "failed", &short_err)?;
+            return Ok(None);
+        }
+        if !res.conversation_id.is_empty() {
+            self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+        }
+        Ok(Some(run_id))
+    }
+
+    fn dispatch_ingest(&mut self) -> Result<Option<String>> {
+        let model = self
+            .cfg
+            .models
+            .get("ingest")
+            .cloned()
+            .unwrap_or_else(|| "flash".into());
+        let run_id = self.db.start_run("ingest", "tier0", None, None, None)?;
+        let events = self
+            .db
+            .claim_pending_events(&run_id, Some(&["ingest_trigger"]), &[], 20)?;
+        if events.is_empty() {
+            self.db.finish_run(&run_id, "done", "no ingest trigger")?;
+            return Ok(None);
+        }
+
+        let mut summary = run_deterministic_ingest(
+            &self.cfg,
+            &self.db,
+            None,
+            Some(&self.dispatcher),
+            None,
+            None,
+            None,
+        )?;
+        let manual = events
+            .iter()
+            .any(|e| e.payload.get("manual").and_then(|v| v.as_bool()).unwrap_or(false));
+        let now_ep = utc_now().timestamp();
+        let gmail_due = if self.cfg.gmail_enabled {
+            let last_ep: i64 = self
+                .db
+                .get_kv_or("last_gmail_ingest_epoch", "0")?
+                .parse()
+                .unwrap_or(0);
+            manual || (now_ep - last_ep >= 60)
+        } else {
+            false
+        };
+        let gcalendar_due = if self.cfg.gcalendar_enabled {
+            let last_ep: i64 = self
+                .db
+                .get_kv_or("last_gcalendar_ingest_epoch", "0")?
+                .parse()
+                .unwrap_or(0);
+            manual || (now_ep - last_ep >= self.cfg.gcalendar_ingest_cooldown_sec)
+        } else {
+            false
+        };
+
+        if !summary.needs_llm_triage && !gmail_due && !gcalendar_due {
+            self.db.finish_run(
+                &run_id,
+                "done",
+                "tier-0 deterministic ingest only (0 tokens)",
+            )?;
+            return Ok(Some(run_id));
+        }
+
+        summary.gmail_due = gmail_due;
+        summary.gcalendar_due = gcalendar_due;
+        let prompt = build_ingest_prompt(&self.cfg, &self.db, &run_id, &summary);
+        let mut parts = Vec::new();
+        if gmail_due {
+            parts.push("gmail".to_string());
+        }
+        if gcalendar_due {
+            parts.push("calendar".to_string());
+        }
+        if !summary.raw_candidates.is_empty() {
+            parts.push(format!("{} raw", summary.raw_candidates.len()));
+        }
+        let title = if parts.is_empty() {
+            "baldric ingest".to_string()
+        } else {
+            format!("baldric ingest ({})", parts.join(" + "))
+        };
+        let res = self.dispatcher.new_conversation(
+            &prompt,
+            &model,
+            &title,
+            &["baldric".into(), "ingest".into()],
+        );
+        if !res.ok {
+            self.db.requeue_run_events(&run_id)?;
+            let short_err: String = res.error.chars().take(240).collect();
+            self.db.finish_run(&run_id, "failed", &short_err)?;
+            return Ok(None);
+        }
+        if !res.conversation_id.is_empty() {
+            self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+        }
+        Ok(Some(run_id))
+    }
+
+    fn dispatch_brief(&mut self) -> Result<Option<String>> {
+        let model = self
+            .cfg
+            .models
+            .get("brief")
+            .cloned()
+            .unwrap_or_else(|| "flash".into());
+        let run_id = self.db.start_run("brief", &model, None, None, None)?;
+        let events = self
+            .db
+            .claim_pending_events(&run_id, Some(&["brief_trigger"]), &[], 20)?;
+        if events.is_empty() {
+            self.db.finish_run(&run_id, "done", "no brief trigger")?;
+            return Ok(None);
+        }
+
+        let _ = run_deterministic_ingest(
+            &self.cfg,
+            &self.db,
+            None,
+            Some(&self.dispatcher),
+            None,
+            None,
+            None,
+        )?;
+        let manual = events
+            .iter()
+            .any(|e| e.payload.get("manual").and_then(|v| v.as_bool()).unwrap_or(false));
+        let prompt = build_brief_prompt(&self.cfg, &self.db, &run_id, manual);
+        let res = self.dispatcher.new_conversation(
+            &prompt,
+            &model,
+            "baldric daily brief",
+            &["baldric".into(), "brief".into()],
+        );
+        if !res.ok {
+            self.db.requeue_run_events(&run_id)?;
+            let short_err: String = res.error.chars().take(240).collect();
+            self.db.finish_run(&run_id, "failed", &short_err)?;
+            return Ok(None);
+        }
+        if !res.conversation_id.is_empty() {
+            self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+        }
+        Ok(Some(run_id))
+    }
+
+    fn dispatch_weekly_review(&mut self) -> Result<Option<String>> {
+        let model = self
+            .cfg
+            .models
+            .get("review")
+            .or_else(|| self.cfg.models.get("brief"))
+            .cloned()
+            .unwrap_or_else(|| "flash".into());
+        let run_id = self.db.start_run("review", &model, None, None, None)?;
+        let events = self
+            .db
+            .claim_pending_events(&run_id, Some(&["review_trigger"]), &[], 20)?;
+        if events.is_empty() {
+            self.db.finish_run(&run_id, "done", "no review trigger")?;
+            return Ok(None);
+        }
+        let manual = events
+            .iter()
+            .any(|e| e.payload.get("manual").and_then(|v| v.as_bool()).unwrap_or(false));
+        let thread_id = events
+            .iter()
+            .rev()
+            .find_map(|e| e.payload.get("thread_id").and_then(|v| v.as_i64()));
+        let prompt = build_weekly_review_prompt(&self.cfg, &self.db, &run_id, manual, thread_id);
+        let res = self.dispatcher.new_conversation(
+            &prompt,
+            &model,
+            "baldric weekly review",
+            &["baldric".into(), "review".into()],
+        );
+        if !res.ok {
+            self.db.requeue_run_events(&run_id)?;
+            let short_err: String = res.error.chars().take(240).collect();
+            self.db.finish_run(&run_id, "failed", &short_err)?;
+            return Ok(None);
+        }
+        if !res.conversation_id.is_empty() {
+            self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+        }
+        Ok(Some(run_id))
+    }
+
+    // --- Step 6: Outbox Delivery ---
+
+    pub fn drain_outbox(&mut self) -> Result<usize> {
+        let pending = self.db.list_pending_outbox(20)?;
+        let mut sent_count = 0;
+        for item in pending {
+            let file_path = item
+                .meta
+                .get("file_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let report_text = if let Some(fp) = file_path {
+                let fname = Path::new(fp)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| fp.to_string());
+                if item.text.trim().is_empty() {
+                    format!("Sent file {fname}")
+                } else {
+                    format!("Sent file {fname} — {}", item.text)
+                }
+            } else {
+                item.text.clone()
+            };
+
+            if !self.telegram.enabled() {
+                self.log_info(&format!("[OUTBOX:{}] {report_text}", item.kind));
+                self.db.mark_outbox_sent(item.id, Some("local"))?;
+                append_reported(
+                    &self.cfg.paths(),
+                    &report_text,
+                    &item.kind,
+                    item.task_slug.as_deref(),
+                    self.cfg.reported_max_entries,
+                )?;
+                sent_count += 1;
+                continue;
+            }
+
+            if !self.telegram.allow_send() {
+                break;
+            }
+
+            let markup = if item.kind == "approval" {
+                item.task_slug
+                    .as_deref()
+                    .map(|slug| approval_inline_keyboard(slug, Some(item.id)))
+            } else {
+                None
+            };
+
+            let thread_id = item.meta.get("thread_id").and_then(|v| v.as_i64());
+            let send_res = if let Some(fp) = file_path {
+                self.telegram.send_document(
+                    Path::new(fp),
+                    &item.text,
+                    true,
+                    markup.as_ref(),
+                    thread_id,
+                )
+            } else {
+                self.telegram
+                    .send_message(&item.text, true, markup.as_ref(), thread_id)
+            };
+
+            match send_res {
+                Ok(msg_id) => {
+                    self.db.mark_outbox_sent(item.id, msg_id.as_deref())?;
+                    append_reported(
+                        &self.cfg.paths(),
+                        &report_text,
+                        &item.kind,
+                        item.task_slug.as_deref(),
+                        self.cfg.reported_max_entries,
+                    )?;
+                    sent_count += 1;
+                }
+                Err(e) => {
+                    eprintln!("[baldricd] Outbox delivery failed for #{}: {e}", item.id);
+                    self.db.mark_outbox_failed(item.id, &e.to_string(), 5)?;
+                }
+            }
+        }
+        Ok(sent_count)
+    }
+
+    pub fn tick(&mut self, telegram_timeout: Option<u64>) -> Result<TickReport> {
+        let tg = self.poll_telegram(telegram_timeout)?;
+        let q = self.ingest_queue_dir()?;
+        let tmr = self.tick_timers()?;
+        let rec = self.reconcile_runs()?;
+        let dispatched = self.dispatch_next()?;
+        let out = self.drain_outbox()?;
+        Ok(TickReport {
+            telegram_ingested: tg,
+            queue_ingested: q,
+            timers_fired: tmr,
+            runs_reconciled: rec,
+            dispatched_run: dispatched,
+            outbox_sent: out,
+        })
+    }
+
+    pub fn run_forever(&mut self, stop_flag: Arc<AtomicBool>) {
+        eprintln!(
+            "[baldricd] started (home={}, telegram={}, rust)",
+            self.cfg.paths().home.display(),
+            if self.telegram.enabled() {
+                "enabled"
+            } else {
+                "local-only"
+            }
+        );
+        let poll_timeout = if self.telegram.enabled() { Some(2) } else { Some(0) };
+        let sleep_dur = Duration::from_secs_f64(self.cfg.loop_interval_sec.max(0.1));
+        while !stop_flag.load(Ordering::Relaxed) {
+            if let Err(e) = self.tick(poll_timeout) {
+                eprintln!("[baldricd] tick error: {e}");
+            }
+            thread::sleep(sleep_dur);
+        }
+        eprintln!("[baldricd] stopped cleanly.");
+    }
+}

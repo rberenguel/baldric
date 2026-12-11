@@ -1,0 +1,799 @@
+//! Full end-to-end parity tests for the Rust Baldric daemon, ingest pipeline, and CLI binary.
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::tempdir;
+
+use baldric::agentapi::{AgentDispatcher, DispatchResult};
+use baldric::config::load_config;
+use baldric::daemon::BaldricDaemon;
+use baldric::ingest::{run_deterministic_ingest, IngestSource, SourceCollectResult};
+use baldric::local_llm::LocalLlamaTransport;
+use baldric::memory::{create_task, parse_task_file, write_topic, CreateTaskOpts};
+use baldric::telegram::{SlidingWindowRateLimiter, TelegramTransport};
+
+use std::cell::RefCell;
+
+type SentMessage = (String, Option<Value>, Option<i64>);
+
+struct RecordingTelegram {
+    incoming: RefCell<Vec<Value>>,
+    sent_messages: RefCell<Vec<SentMessage>>,
+    sent_documents: RefCell<Vec<(String, String, Option<i64>)>>,
+    created_topics: RefCell<Vec<(i64, String)>>,
+    answered_callbacks: RefCell<Vec<(String, String)>>,
+    rate_limiter: SlidingWindowRateLimiter,
+    seq: RefCell<i64>,
+    topic_seq: RefCell<i64>,
+}
+
+impl RecordingTelegram {
+    fn new() -> Self {
+        Self {
+            incoming: RefCell::new(Vec::new()),
+            sent_messages: RefCell::new(Vec::new()),
+            sent_documents: RefCell::new(Vec::new()),
+            created_topics: RefCell::new(Vec::new()),
+            answered_callbacks: RefCell::new(Vec::new()),
+            rate_limiter: SlidingWindowRateLimiter::new(20, 10.0),
+            seq: RefCell::new(100),
+            topic_seq: RefCell::new(500),
+        }
+    }
+}
+
+impl TelegramTransport for RecordingTelegram {
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn allow_send(&mut self) -> bool {
+        self.rate_limiter.allow()
+    }
+    fn get_updates(&self, offset: i64, _timeout: Option<u64>) -> Result<Vec<Value>> {
+        Ok(self
+            .incoming
+            .borrow()
+            .iter()
+            .filter(|u| u.get("update_id").and_then(|v| v.as_i64()).unwrap_or(0) >= offset)
+            .cloned()
+            .collect())
+    }
+    fn answer_callback_query(&self, id: &str, text: &str) {
+        self.answered_callbacks
+            .borrow_mut()
+            .push((id.to_string(), text.to_string()));
+    }
+    fn create_forum_topic(&self, name: &str) -> Result<i64> {
+        let mut s = self.topic_seq.borrow_mut();
+        *s += 1;
+        let tid = *s;
+        self.created_topics
+            .borrow_mut()
+            .push((tid, name.to_string()));
+        Ok(tid)
+    }
+    fn send_message(
+        &self,
+        text: &str,
+        _markdown: bool,
+        reply_markup: Option<&Value>,
+        thread_id: Option<i64>,
+    ) -> Result<Option<String>> {
+        let mut s = self.seq.borrow_mut();
+        *s += 1;
+        self.sent_messages
+            .borrow_mut()
+            .push((text.to_string(), reply_markup.cloned(), thread_id));
+        Ok(Some(s.to_string()))
+    }
+    fn send_document(
+        &self,
+        file_path: &Path,
+        caption: &str,
+        _markdown: bool,
+        _reply_markup: Option<&Value>,
+        thread_id: Option<i64>,
+    ) -> Result<Option<String>> {
+        let mut s = self.seq.borrow_mut();
+        *s += 1;
+        self.sent_documents.borrow_mut().push((
+            file_path.to_string_lossy().to_string(),
+            caption.to_string(),
+            thread_id,
+        ));
+        Ok(Some(s.to_string()))
+    }
+}
+
+#[derive(Default)]
+struct FakeDispatcher {
+    new_calls: Vec<Value>,
+    send_calls: Vec<Value>,
+    run_states: HashMap<String, String>,
+    seq: u64,
+}
+
+impl AgentDispatcher for FakeDispatcher {
+    fn new_conversation(
+        &mut self,
+        prompt: &str,
+        model: &str,
+        title: &str,
+        tags: &[String],
+    ) -> DispatchResult {
+        self.new_conversation_in_project(prompt, model, title, tags, None)
+    }
+
+    fn new_conversation_in_project(
+        &mut self,
+        prompt: &str,
+        model: &str,
+        title: &str,
+        tags: &[String],
+        project_id_override: Option<&str>,
+    ) -> DispatchResult {
+        self.seq += 1;
+        let cid = format!("00000000-0000-4000-8000-{:012}", self.seq);
+        self.new_calls.push(json!({
+            "conversation_id": cid,
+            "prompt": prompt,
+            "model": model,
+            "title": title,
+            "tags": tags,
+            "project_id": project_id_override,
+        }));
+        self.run_states.insert(cid.clone(), "RUN_STATE_RUNNING".into());
+        DispatchResult::ok(cid, "ok".into())
+    }
+
+    fn send_message(&mut self, conversation_id: &str, content: &str, title: &str) -> DispatchResult {
+        self.send_calls.push(json!({
+            "conversation_id": conversation_id,
+            "content": content,
+            "title": title,
+            "as_user": false,
+        }));
+        self.run_states
+            .insert(conversation_id.to_string(), "RUN_STATE_RUNNING".into());
+        DispatchResult::ok(conversation_id.to_string(), "ok".into())
+    }
+
+    fn send_message_as_user(
+        &mut self,
+        conversation_id: &str,
+        content: &str,
+        model: Option<&str>,
+        title: &str,
+    ) -> DispatchResult {
+        self.send_calls.push(json!({
+            "conversation_id": conversation_id,
+            "content": content,
+            "model": model,
+            "title": title,
+            "as_user": true,
+        }));
+        self.run_states
+            .insert(conversation_id.to_string(), "RUN_STATE_RUNNING".into());
+        DispatchResult::ok(conversation_id.to_string(), "ok".into())
+    }
+
+    fn get_run_state(&self, conversation_id: &str) -> Option<String> {
+        self.run_states.get(conversation_id).cloned()
+    }
+
+    fn list_conversations(&self, _page_size: usize, _include_archived: bool) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
+fn baldric_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_baldric")
+}
+
+#[test]
+fn tier0_commands_spend_zero_llm_calls_and_ignore_strangers() {
+    let dir = tempdir().unwrap();
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 12345;
+    cfg.debounce_sec = 0.0;
+
+    let tg = RecordingTelegram::new();
+    let disp = FakeDispatcher::default();
+    let mut daemon = BaldricDaemon::new(cfg, tg, disp, false).unwrap();
+
+    *daemon.telegram.incoming.borrow_mut() = vec![
+        json!({"update_id": 1, "message": {"chat": {"id": 99999}, "text": "hack me"}}),
+        json!({"update_id": 2, "message": {"chat": {"id": 12345}, "text": "/status"}}),
+        json!({"update_id": 3, "message": {"chat": {"id": 12345}, "text": "/ledger"}}),
+    ];
+
+    let rep = daemon.tick(Some(0)).unwrap();
+    assert_eq!(rep.telegram_ingested, 0);
+    assert_eq!(daemon.dispatcher.new_calls.len(), 0);
+    assert_eq!(daemon.telegram.sent_messages.borrow().len(), 2);
+    assert!(daemon.telegram.sent_messages.borrow()[0]
+        .0
+        .contains("baldric status"));
+}
+
+#[test]
+fn intake_batching_fts5_and_reconcile_idle() {
+    let dir = tempdir().unwrap();
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 12345;
+    cfg.debounce_sec = 0.0;
+
+    let mut daemon = BaldricDaemon::new(cfg, RecordingTelegram::new(), FakeDispatcher::default(), false).unwrap();
+    write_topic(
+        &daemon.cfg.paths(),
+        &daemon.db,
+        "homelab",
+        "# Homelab\n- NAS runs TrueNAS #time:2026-12-12 (src: manual)\n",
+        Some("Home lab NAS and backup schedule"),
+        Some("truenas, nas, backups"),
+        150,
+    )
+    .unwrap();
+
+    *daemon.telegram.incoming.borrow_mut() = vec![
+        json!({"update_id": 10, "message": {"chat": {"id": 12345}, "text": "check my NAS backups"}}),
+        json!({"update_id": 11, "message": {"chat": {"id": 12345}, "text": "especially TrueNAS"}}),
+    ];
+    let r1 = daemon.tick(Some(0)).unwrap();
+    assert_eq!(r1.telegram_ingested, 2);
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    let call = &daemon.dispatcher.new_calls[0];
+    assert_eq!(call["model"], "flash");
+    assert!(call["prompt"].as_str().unwrap().contains("topics/homelab.md"));
+    let cid = call["conversation_id"].as_str().unwrap().to_string();
+
+    // Single active intake: new message waits while intake is running
+    daemon
+        .telegram
+        .incoming
+        .borrow_mut()
+        .push(json!({"update_id": 12, "message": {"chat": {"id": 12345}, "text": "one more"}}));
+    let r2 = daemon.tick(Some(0)).unwrap();
+    assert!(r2.dispatched_run.is_none());
+
+    // Mark idle -> next tick dispatches queued message
+    daemon
+        .dispatcher
+        .run_states
+        .insert(cid, "RUN_STATE_IDLE".into());
+    let r3 = daemon.tick(Some(0)).unwrap();
+    assert!(r3.dispatched_run.is_some());
+    assert_eq!(daemon.dispatcher.new_calls.len(), 2);
+}
+
+#[test]
+fn long_slug_approval_callback_resume_and_send_document() {
+    let dir = tempdir().unwrap();
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.debounce_sec = 0.0;
+
+    let mut daemon = BaldricDaemon::new(cfg, RecordingTelegram::new(), FakeDispatcher::default(), false).unwrap();
+    let long_slug = "20261211-try-local-soft-llm-first-pass-pre-filter-for-bal";
+    let task = create_task(
+        &daemon.cfg.paths(),
+        &CreateTaskOpts {
+            title: "Try local soft LLM",
+            body: "",
+            slug: Some(long_slug),
+            complexity: "medium",
+            model_tier: "gemini-4-neon-medium",
+            waiting_on: "",
+            next_check: "",
+            verification_steps: vec!["done".into()],
+        },
+    )
+    .unwrap();
+
+    daemon
+        .db
+        .enqueue_event(
+            "cli",
+            "task_dispatch",
+            &json!({"task_slug": task.slug}),
+            None,
+            Some(&task.slug),
+            None,
+            5,
+        )
+        .unwrap();
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.new_calls[0]["model"], "gemini-4-neon-medium");
+    let worker_conv = parse_task_file(&task.path).unwrap().meta_str("conversation_id");
+    assert!(!worker_conv.is_empty());
+
+    // Queue approval with >56-char slug -> uses short approve_ob:<id> callback_data
+    let oid = daemon
+        .db
+        .enqueue_outbox("Wire Qwen3.5-4B?", "approval", Some(&task.slug), None, None)
+        .unwrap()
+        .unwrap();
+    for r in daemon.db.active_runs(None).unwrap() {
+        daemon.db.finish_run(&r.id, "done", "waiting").unwrap();
+    }
+    daemon.tick(Some(0)).unwrap();
+    let sent = daemon.telegram.sent_messages.borrow();
+    assert_eq!(sent.len(), 1);
+    let kb = sent[0].1.as_ref().unwrap();
+    assert_eq!(kb["inline_keyboard"][0][0]["callback_data"], format!("approve_ob:{oid}"));
+    drop(sent);
+
+    // Tap Approve button -> resumes exact worker conversation via send_message
+    *daemon.telegram.incoming.borrow_mut() = vec![json!({
+        "update_id": 50,
+        "callback_query": {
+            "id": "cb-1",
+            "data": format!("approve_ob:{oid}"),
+            "message": {"chat": {"id": 42}}
+        }
+    })];
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.send_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.send_calls[0]["conversation_id"], worker_conv);
+
+    // CLI `baldric send --file` -> Telegram sendDocument
+    let report = dir.path().join("summary.pdf");
+    fs::write(&report, b"%PDF-1.7 sample").unwrap();
+    let out = Command::new(baldric_bin())
+        .args([
+            "--home",
+            &dir.path().to_string_lossy(),
+            "send",
+            "--file",
+            &report.to_string_lossy(),
+            "Compiled report",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    daemon.drain_outbox().unwrap();
+    let docs = daemon.telegram.sent_documents.borrow();
+    assert_eq!(docs.len(), 1);
+    assert!(docs[0].0.ends_with("summary.pdf"));
+    assert_eq!(docs[0].1, "Compiled report");
+}
+
+#[test]
+fn cli_worker_report_routes_through_intake_and_deduplicates() {
+    let dir = tempdir().unwrap();
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.debounce_sec = 0.0;
+
+    let mut daemon = BaldricDaemon::new(cfg, RecordingTelegram::new(), FakeDispatcher::default(), false).unwrap();
+
+    let run_report = || {
+        Command::new(baldric_bin())
+            .args([
+                "--home",
+                &dir.path().to_string_lossy(),
+                "report",
+                "20261213-erh-report",
+                "Report ready on disk",
+                "--status",
+                "approval",
+                "--question",
+                "Send PDF to Telegram?",
+                "--artifact",
+                "/tmp/erh.pdf",
+                "--run-id",
+                "run-xyz",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let o1 = run_report();
+    assert!(o1.status.success());
+    let v1: Value = serde_json::from_slice(&o1.stdout).unwrap();
+    assert_eq!(v1["deduplicated"], false);
+
+    let o2 = run_report();
+    let v2: Value = serde_json::from_slice(&o2.stdout).unwrap();
+    assert_eq!(v2["deduplicated"], true);
+
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.telegram.sent_messages.borrow().len(), 0);
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.new_calls[0]["model"], "flash");
+    let prompt = daemon.dispatcher.new_calls[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("worker/worker_report"));
+    assert!(prompt.contains("worker_status=approval"));
+    assert!(prompt.contains("Send PDF to Telegram?"));
+    assert!(prompt.contains("/tmp/erh.pdf"));
+}
+
+struct StaticSource(Vec<Value>);
+impl IngestSource for StaticSource {
+    fn name(&self) -> &'static str {
+        "static_test"
+    }
+    fn collect(&self, _cfg: &baldric::config::BaldricConfig, _db: &baldric::db::BaldricDB, _s: &str) -> Result<SourceCollectResult> {
+        Ok(SourceCollectResult {
+            source: "static_test".into(),
+            upserted: 0,
+            raw_candidates: self.0.clone(),
+        })
+    }
+}
+
+struct FakeLlama(Value);
+impl LocalLlamaTransport for FakeLlama {
+    fn classify_batch(&self, _s: &str, _u: &str, _m: usize) -> (Option<Value>, bool, String) {
+        (Some(self.0.clone()), true, String::new())
+    }
+}
+
+#[test]
+fn tier05_drops_noise_commits_only_dropped_watermarks_and_keeps_claims() {
+    let dir = tempdir().unwrap();
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.local_prefilter_enabled = true;
+    let db = baldric::db::BaldricDB::open(cfg.paths().db_file()).unwrap();
+    baldric::memory::init_state(&cfg, &db).unwrap();
+
+    db.set_kv(
+        "pending_conv_watermarks",
+        &serde_json::to_string(&json!([
+            {"conversation_id": "c_noise", "title": "Typo", "project_id": "p", "last_seen_update_time": "2026-12-13T08:00:00Z", "last_ingested_step": 4},
+            {"conversation_id": "c_keep", "title": "Engine", "project_id": "p", "last_seen_update_time": "2026-12-13T08:05:00Z", "last_ingested_step": 9},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let src = StaticSource(vec![
+        json!({"source": "antigravity", "conversation_id": "c_noise", "source_ref": "agy:c_noise", "title": "Typo", "all_user_turns": ["Fix typo"]}),
+        json!({"source": "antigravity", "conversation_id": "c_keep", "source_ref": "agy:c_keep", "title": "Engine", "all_user_turns": ["Benchmark bumpalo allocator"]}),
+    ]);
+    let llm = FakeLlama(json!({
+        "items": [
+            {"source_ref": "agy:c_noise", "decision": "ignore", "confidence": "high", "claims": []},
+            {"source_ref": "agy:c_keep", "decision": "keep", "confidence": "high", "claims": ["Benchmark bumpalo allocator"]},
+        ]
+    }));
+
+    let summary = run_deterministic_ingest(
+        &cfg,
+        &db,
+        Some(&[&src]),
+        None,
+        Some(&llm),
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert!(summary.needs_llm_triage);
+    assert_eq!(summary.raw_candidates.len(), 1);
+    assert_eq!(summary.raw_candidates[0]["source_ref"], "agy:c_keep");
+    assert_eq!(
+        summary.raw_candidates[0]["local_extracted_claims"][0],
+        "Benchmark bumpalo allocator"
+    );
+    assert!(db.get_conversation_watermark("c_noise").unwrap().is_some());
+    assert!(db.get_conversation_watermark("c_keep").unwrap().is_none());
+}
+
+#[test]
+fn telegram_threads_auto_route_cross_repo_and_harvest_idle_reply() {
+    let dir = tempdir().unwrap();
+    let brain_dir = dir.path().join("brain");
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.debounce_sec = 0.0;
+    cfg.brain_dir = brain_dir.to_string_lossy().to_string();
+
+    let mut daemon =
+        BaldricDaemon::new(cfg, RecordingTelegram::new(), FakeDispatcher::default(), false).unwrap();
+
+    // Seed tracked repo `tsuba` with known project_id and existing conversation_id
+    let tsuba_cid = "7f81987c-4c08-43c9-a039-6c2549fe9441";
+    let tsuba_pid = "2d446749-b4b7-4a1c-855a-224fec02b8f4";
+    daemon
+        .db
+        .upsert_project_state(&baldric::db::ProjectStateUpdate {
+            name: "tsuba",
+            path: Some("/Users/ruben/code/tsuba"),
+            status: Some("active"),
+            last_conv_id: Some(tsuba_cid),
+            last_conv_title: Some("tsuba dev"),
+            ..Default::default()
+        })
+        .unwrap();
+    daemon
+        .db
+        .upsert_conversation_watermark(
+            tsuba_cid,
+            "tsuba dev",
+            tsuba_pid,
+            "2026-12-13T08:00:00Z",
+            5,
+            "active",
+        )
+        .unwrap();
+
+    // Pre-existing transcript with step 5
+    let log_dir = brain_dir
+        .join(tsuba_cid)
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let transcript = log_dir.join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            json!({"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Old reply before dispatch"})
+        ),
+    )
+    .unwrap();
+
+    // 1) User runs `/thread tsuba` in General chat -> creates forum topic 501 + binds tsuba
+    *daemon.telegram.incoming.borrow_mut() = vec![json!({
+        "update_id": 100,
+        "message": {"chat": {"id": 42}, "text": "/thread tsuba"}
+    })];
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.telegram.created_topics.borrow().len(), 1);
+    let (new_tid, topic_name) = daemon.telegram.created_topics.borrow()[0].clone();
+    assert_eq!(topic_name, "tsuba");
+    assert_eq!(new_tid, 501);
+    assert!(daemon
+        .telegram
+        .sent_messages
+        .borrow()
+        .iter()
+        .any(|(txt, _, tid)| *tid == Some(501) && txt.contains("tsuba")));
+
+    // 2) User posts inside thread 501 -> auto-routes via send_message_as_user to tsuba_cid!
+    daemon.telegram.incoming.borrow_mut().push(json!({
+        "update_id": 101,
+        "message": {
+            "chat": {"id": 42},
+            "message_thread_id": 501,
+            "text": "Fix the clippy warning in parser.rs"
+        }
+    }));
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.send_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.send_calls[0]["conversation_id"], tsuba_cid);
+    assert_eq!(daemon.dispatcher.send_calls[0]["as_user"], true);
+    assert!(daemon.dispatcher.send_calls[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Fix the clippy warning in parser.rs"));
+
+    // 3) tsuba agent writes new assistant reply at step 8 and goes RUN_STATE_IDLE ->
+    //    reconcile_runs harvests reply -> enqueues worker_report -> Intake receives thread_id=501!
+    let mut existing = fs::read_to_string(&transcript).unwrap();
+    existing.push_str(&format!(
+        "{}\n",
+        json!({"step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Fixed clippy warning in parser.rs and all 24 unit tests pass."})
+    ));
+    fs::write(&transcript, existing).unwrap();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(tsuba_cid.into(), "RUN_STATE_IDLE".into());
+
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    let intake_prompt = daemon.dispatcher.new_calls[0]["prompt"].as_str().unwrap();
+    assert!(intake_prompt.contains("repo_worker/worker_report"));
+    assert!(intake_prompt.contains("thread_id=501"));
+    assert!(intake_prompt.contains("repo=tsuba"));
+    assert!(intake_prompt.contains("Fixed clippy warning in parser.rs"));
+
+    // Mark Intake done so next dispatch can proceed cleanly
+    let intake_cid = daemon.dispatcher.new_calls[0]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(intake_cid, "RUN_STATE_IDLE".into());
+
+    // 4) `/repo tsuba --new ...` spawns fresh conversation in tsuba's project_id
+    daemon.telegram.incoming.borrow_mut().push(json!({
+        "update_id": 102,
+        "message": {
+            "chat": {"id": 42},
+            "message_thread_id": 501,
+            "text": "/repo tsuba --new Audit memory allocations"
+        }
+    }));
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.new_calls.len(), 2);
+    assert_eq!(daemon.dispatcher.new_calls[1]["project_id"], tsuba_pid);
+    assert!(daemon.dispatcher.new_calls[1]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Audit memory allocations"));
+
+    // 5) CLI `baldric send --thread 777 "Thread reply"` delivers with thread_id=Some(777)
+    let out = Command::new(baldric_bin())
+        .args([
+            "--home",
+            &dir.path().to_string_lossy(),
+            "send",
+            "--thread",
+            "777",
+            "Thread reply",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    daemon.drain_outbox().unwrap();
+    assert!(daemon
+        .telegram
+        .sent_messages
+        .borrow()
+        .iter()
+        .any(|(txt, _, tid)| txt == "Thread reply" && *tid == Some(777)));
+}
+
+#[test]
+fn topic_bound_threads_dream_deltas_weekly_review_and_diagrams() {
+    let dir = tempdir().unwrap();
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.debounce_sec = 0.0;
+
+    let mut daemon =
+        BaldricDaemon::new(cfg, RecordingTelegram::new(), FakeDispatcher::default(), false).unwrap();
+
+    // Advance last_dreamed_at to slightly in the past so new deltas are detected
+    daemon.db.set_kv("last_dreamed_at", "2026-12-01T00:00:00Z").unwrap();
+
+    // 1) `/thread home` creates a topic-bound thread + seeds topics/home.md
+    *daemon.telegram.incoming.borrow_mut() = vec![json!({
+        "update_id": 200,
+        "message": {"chat": {"id": 42}, "text": "/thread home"}
+    })];
+    daemon.tick(Some(0)).unwrap();
+    assert!(dir.path().join("topics").join("home.md").is_file());
+    let th = daemon.db.get_telegram_thread(501).unwrap().unwrap();
+    assert_eq!(th.kind, "topic");
+    assert_eq!(th.topic_slug, "home");
+
+    // 2) Message in topic-bound thread 501 preloads topics/home.md in Intake
+    daemon.telegram.incoming.borrow_mut().push(json!({
+        "update_id": 201,
+        "message": {
+            "chat": {"id": 42},
+            "message_thread_id": 501,
+            "text": "Our boiler maintenance is with SwissTherm every October."
+        }
+    }));
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    let intake_prompt = daemon.dispatcher.new_calls[0]["prompt"].as_str().unwrap();
+    assert!(intake_prompt.contains("Bound Thread Topic(s) (Preloaded)"));
+    assert!(intake_prompt.contains("topics/home.md"));
+    assert!(intake_prompt.contains("thread_id=501"));
+
+    // Mark Intake idle so Dreamer & Weekly Review can run
+    let intake_cid = daemon.dispatcher.new_calls[0]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(intake_cid, "RUN_STATE_IDLE".into());
+
+    // Add a ledger item & a stale project (>14d old with leftovers)
+    daemon
+        .db
+        .upsert_ledger_item(&baldric::db::NewLedgerItem {
+            title: "Book SwissTherm service",
+            details: "",
+            status: "open",
+            priority: 2,
+            category: "home",
+            source: "telegram",
+            source_ref: Some("tg:201"),
+            provenance: "#direct (src: telegram)",
+            due_at: None,
+            snooze_until: None,
+            waiting_on: "",
+            task_slug: None,
+            actor: "intake",
+            reason: "user mentioned boiler service",
+        })
+        .unwrap();
+    daemon
+        .db
+        .upsert_project_state(&baldric::db::ProjectStateUpdate {
+            name: "quadrets",
+            status: Some("active"),
+            current_state: Some("prototype works"),
+            leftovers: Some("add mobile touch gestures"),
+            last_activity_at: Some("2026-11-01T10:00:00Z"),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 3) Dream deltas include ledger_history_deltas, changed_projects, and topic_thread_messages!
+    let deltas = baldric::memory::scan_dream_deltas(&daemon.cfg.paths(), &daemon.db, &daemon.cfg)
+        .unwrap();
+    assert!(!deltas.ledger_history_deltas.is_empty());
+    assert!(!deltas.changed_projects.is_empty());
+    assert_eq!(deltas.topic_thread_messages.len(), 1);
+    assert_eq!(deltas.topic_thread_messages[0]["topic_slug"], "home");
+
+    // 4) `/review` inside thread 501 dispatches weekly review carrying stale project & --thread 501
+    daemon.telegram.incoming.borrow_mut().push(json!({
+        "update_id": 202,
+        "message": {"chat": {"id": 42}, "message_thread_id": 501, "text": "/review"}
+    }));
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.new_calls.len(), 2);
+    let rev_prompt = daemon.dispatcher.new_calls[1]["prompt"].as_str().unwrap();
+    assert!(rev_prompt.contains("Weekly Review"));
+    assert!(rev_prompt.contains("quadrets"));
+    assert!(rev_prompt.contains("add mobile touch gestures"));
+    assert!(rev_prompt.contains("--thread 501"));
+
+    // 5) Deterministic diagram rendering (SVG -> PNG & gnuplot -> PNG) via CLI
+    let svg_in = dir.path().join("box.svg");
+    let svg_png = dir.path().join("box.png");
+    fs::write(
+        &svg_in,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100"><rect x="10" y="10" width="180" height="80" rx="8" fill="#1b5e20"/><text x="100" y="55" fill="#ffffff" text-anchor="middle" font-size="16">Baldric</text></svg>"##,
+    )
+    .unwrap();
+    let r_svg = Command::new(baldric_bin())
+        .args([
+            "--home",
+            &dir.path().to_string_lossy(),
+            "render",
+            "svg",
+            &svg_in.to_string_lossy(),
+            "--out",
+            &svg_png.to_string_lossy(),
+            "--width",
+            "400",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_svg.status.success(),
+        "render svg failed: {}",
+        String::from_utf8_lossy(&r_svg.stderr)
+    );
+    assert!(fs::metadata(&svg_png).unwrap().len() > 200);
+
+    let gp_in = dir.path().join("sine.gp");
+    let gp_pdf = dir.path().join("sine.pdf");
+    fs::write(&gp_in, "set title 'Test'\nplot [0:6.28] sin(x) ls 1\n").unwrap();
+    let r_gp = Command::new(baldric_bin())
+        .args([
+            "--home",
+            &dir.path().to_string_lossy(),
+            "render",
+            "gnuplot",
+            &gp_in.to_string_lossy(),
+            "--out",
+            &gp_pdf.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_gp.status.success(),
+        "render gnuplot failed: {}",
+        String::from_utf8_lossy(&r_gp.stderr)
+    );
+    assert!(fs::metadata(&gp_pdf).unwrap().len() > 500);
+}

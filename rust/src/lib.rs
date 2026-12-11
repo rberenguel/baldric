@@ -1,0 +1,17 @@
+//! Baldric: local-first, file-backed always-on chief-of-staff & autonomous agent harness.
+
+pub mod agentapi;
+pub mod config;
+pub mod cron;
+pub mod daemon;
+pub mod db;
+pub mod imap_mail;
+pub mod ingest;
+pub mod ledger;
+pub mod local_llm;
+pub mod locks;
+pub mod memory;
+pub mod projects;
+pub mod prompts;
+pub mod render;
+pub mod telegram;
