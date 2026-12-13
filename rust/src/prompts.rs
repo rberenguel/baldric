@@ -111,12 +111,7 @@ fn baldric_bin_str(cfg: &BaldricConfig) -> String {
         .to_string()
 }
 
-pub fn build_intake_prompt(
-    cfg: &BaldricConfig,
-    db: &BaldricDB,
-    run_id: &str,
-    events: &[Event],
-) -> String {
+fn format_intake_events(events: &[Event]) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut query_parts = Vec::new();
     let mut formatted_events = Vec::new();
     let mut bound_topics: Vec<String> = Vec::new();
@@ -132,7 +127,16 @@ pub fn build_intake_prompt(
 
         let mut extra = String::new();
         if let Some(tid) = ev.payload.get("thread_id").and_then(|v| v.as_i64()) {
-            extra.push_str(&format!(" | thread_id={tid}"));
+            let ttitle = ev
+                .payload
+                .get("thread_title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            if let Some(t) = ttitle {
+                extra.push_str(&format!(" | thread_id={tid} ({t})"));
+            } else {
+                extra.push_str(&format!(" | thread_id={tid}"));
+            }
         }
         if let Some(tslug) = ev
             .payload
@@ -150,6 +154,17 @@ pub fn build_intake_prompt(
         }
         if let Some(fwd) = ev.payload.get("forwarded_from").and_then(|v| v.as_str()) {
             extra.push_str(&format!(" | forwarded_from={fwd}"));
+        }
+        if let Some(atts) = ev
+            .payload
+            .get("attachments")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+        {
+            extra.push_str(&format!(
+                " | attachments={}",
+                serde_json::to_string(atts).unwrap_or_default()
+            ));
         }
         if ev.kind == "timer_followup" {
             let tmode = ev
@@ -190,6 +205,66 @@ pub fn build_intake_prompt(
         ));
     }
 
+    (query_parts, formatted_events, bound_topics)
+}
+
+/// Slim delta prompt for Turns 2..N on the warm, cached centralized Overseer conversation.
+/// Omits PREFERENCES.md, SKILL rubric, tracked repos, and reported.md since they are already
+/// in the Overseer's cached prefix; only injects newly-referenced bound topic files once.
+pub fn build_intake_followup_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    events: &[Event],
+    newly_bound_topics: &[String],
+) -> String {
+    let (query_parts, formatted_events, _bound_topics) = format_intake_events(events);
+    let paths = cfg.paths();
+    let hits = surface_relevant_topics(&paths, db, &query_parts.join(" "), cfg.top_k_topics)
+        .unwrap_or_default();
+    let new_topics_section = if newly_bound_topics.is_empty() {
+        String::new()
+    } else {
+        let mut blocks = Vec::new();
+        for slug in newly_bound_topics {
+            let p = paths.topics_dir().join(format!("{slug}.md"));
+            let body = read_capped(&p, cfg.max_topic_lines);
+            blocks.push(format!("### topics/{slug}.md\n{body}"));
+        }
+        format!(
+            "\n## Newly Entered Thread Topic(s)\n{}\n",
+            blocks.join("\n\n")
+        )
+    };
+    let pointers_section = if hits.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n## Relevant Topic Pointers\n{}\n",
+            format_topic_pointers(&hits)
+        )
+    };
+    let baldric_bin = baldric_bin_str(cfg);
+
+    format!(
+        "[Baldric Overseer turn | run `{run_id}`]\n\
+## New Events\n\
+{batch}\n\
+{new_topics_section}{pointers_section}\n\
+Handle using your established Baldric Intake rules (always match each reply's `--thread <tid>` to the event's `thread_id`; stay quiet if nothing needs reporting) and close cleanly with:\n\
+`{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
+        batch = formatted_events.join("\n"),
+    )
+}
+
+pub fn build_intake_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    events: &[Event],
+) -> String {
+    let (query_parts, formatted_events, bound_topics) = format_intake_events(events);
+
     let paths = cfg.paths();
     let hits = surface_relevant_topics(&paths, db, &query_parts.join(" "), cfg.top_k_topics)
         .unwrap_or_default();
@@ -222,7 +297,8 @@ pub fn build_intake_prompt(
     let baldric_bin = baldric_bin_str(cfg);
 
     format!(
-        "You are **baldric Intake** (run `{run_id}`). Follow the `baldric-intake` skill in `{repo}/.agents/skills/baldric-intake/SKILL.md`.\n\n\
+        "You are **baldric Overseer** (central Intake & Chief-of-Staff brain, run `{run_id}`). Follow the `baldric-intake` skill in `{repo}/.agents/skills/baldric-intake/SKILL.md`.\n\
+You stay in the loop across ALL Telegram threads, delegated repo completions, background workers, and timers in this persistent conversation.\n\n\
 State home: `{home}`\n\
 CLI helper: `{baldric_bin}`\n\n\
 ## PREFERENCES.md (Always Loaded)\n\
@@ -238,29 +314,67 @@ CLI helper: `{baldric_bin}`\n\n\
 {reported}\n\n\
 ## Incoming Event Batch\n\
 {batch}\n\n\
-## Your Job\n\
-1. Triage the batch:\n\
-   - **Threaded Mode:** If an incoming event carries `thread_id=<tid>`, ALWAYS pass `--thread <tid>` on `{baldric_bin} send` (and on `{baldric_bin} repo-dispatch`) so your reply lands in the same Telegram thread. If it also carries `topic=topics/<slug>.md`, treat that preloaded topic as primary context and file durable `#direct` updates into `<slug>` via `{baldric_bin} topic write <slug> ...`.\n\
-   - If it is a quick question, status check, or direct preference update (`#direct`), handle it directly and send a concise reply via `{baldric_bin} send [--thread <tid>] \"<message>\"`.\n\
-   - **Cross-Repo Delegation:** If the user asks to inspect, debug, or change code in one of the tracked repos above (e.g. `tsuba`, `bonsai`, `mondrian`), delegate directly to that repo's Antigravity workspace:\n\
-     `{baldric_bin} repo-dispatch <repo> \"<clear, self-contained ask>\" [--new] [--thread <tid>]`\n\
-     Then send a crisp 1-line ack (`{baldric_bin} send [--thread <tid>] \"Sent to <repo>...\"`).\n\
-   - **Diagrams & Plots:** When an explanation or report benefits from a clean diagram or chart (without generative images), render gnuplot, SVG, or Graphviz DOT via `{baldric_bin} render <gnuplot|svg|dot> ...` and attach the PNG via `{baldric_bin} send [--thread <tid>] --file <path>` (or embed PDF/PNG in Pandoc).\n\
-   - If the user mentions something they need to do, follow up on, or remember for their daily brief, record it in the Action Ledger with provenance (`#direct` or `#time:YYYY-MM-DD (src: ...)`) via:\n\
-     `{baldric_bin} ledger add \"<title>\" --priority <0|1|2|3> --source telegram --source-ref \"<ref>\" --provenance \"#direct (src: telegram)\" [--due \"<ISO>\"]`\n\
-   - **Worker & Repo Reports (`worker_report`):** You are the **single Chief-of-Staff voice** to the user. Sync the Action Ledger immediately (if `worker_status=done`, close any matching ledger item via `{baldric_bin} ledger done <L-xxx>`; if `blocked`/`approval`, keep it `waiting`). Translate the worker's (or `repo_worker`'s) technical output into a crisp, scannable Telegram update via `{baldric_bin} send [--thread <tid>]`:\n\
-     - If `worker_status=approval`, send with `--kind approval --task <slug>` so Telegram renders Approve/Reject buttons.\n\
-     - If `worker_status=done` or `failed`, send a short outcome; if the worker produced a report/artifact file the user wants to read on Telegram, attach it directly with `{baldric_bin} send [--thread <tid>] --file \"<path>\" \"<short caption>\"`.\n\
-     - If `worker_status=progress`, stay quiet unless the user needs to know.\n\
-   - **Timers (`timer_followup`):** If `timer_mode=remind` (the default), ONLY send a concise Telegram reminder (or ask if the user wants to start the task) — **NEVER auto-dispatch a Worker**. Only auto-dispatch a Worker on a timer when `timer_mode=execute` (which is only set if the user explicitly asked \"do X at <time>\").\n\
-   - If it requires multi-step or stateful agent execution right now (user explicitly asked you to do it now, or `timer_mode=execute`), create/update the task via `{baldric_bin} task create \"<title>\" --complexity <simple|standard|medium|complex>` (respect any `user_tier_hint`), then enqueue worker dispatch via `{baldric_bin} dispatch <slug>` and send a brief acknowledgment if appropriate.\n\
-   - If nothing needs to be communicated to the user, stay quiet.\n\
-2. When done, ALWAYS mark this run complete:\n\
+## Your Job (Switchboard Operator — Stay Thin, Delegate Real Work!)
+1. Triage the batch — keep this persistent Overseer clean and free of minutiae:
+   - **Threaded Mode:** Always match each reply's `--thread <tid>` (and every `task create --thread <tid>` / `dispatch --thread <tid>` / `repo-dispatch --thread <tid>`) to the incoming event's `thread_id=<tid>`. If an event carries `topic=topics/<slug>.md`, treat that topic as context and file `#direct` updates into `<slug>` via `{baldric_bin} topic write <slug> ...`.
+   - **Handle directly ONLY instant, zero-bloat actions:** quick conversational replies from already-loaded context, direct preference updates (`#direct`), Action Ledger adds/updates (`{baldric_bin} ledger add|done|snooze ...`), and reminder timers (`{baldric_bin} timer followup --in <dur> --mode remind ...`).
+   - **Delegate ALL real work to isolated Workers (do NOT bloat this Overseer with raw Gmail/iCloud reads, Calendar dumps, file/code reading, Pandoc builds, or diagram scripts):**
+     - **Tracked repos (`tsuba`, `bonsai`, `mondrian`, etc.):** `{baldric_bin} repo-dispatch <repo> \"<clear, self-contained ask>\" [--new] [--thread <tid>] [--file <path>]...` (always pass local files/Telegram `attachments` via `--file <path>` so Baldric stages them into `.baldric-handoff/`). Send a 1-line ack (`{baldric_bin} send [--thread <tid>] \"Sent to <repo>...\"`).
+     - **Any other lookup, email/calendar search, research, report, diagram (`baldric render`), or multi-step task:** Create a task with `--thread <tid>` (`{baldric_bin} task create \"<title>\" --complexity <simple|standard|medium|complex> [--thread <tid>] --body \"<full user ask + attachments>\"`), then `{baldric_bin} dispatch <slug> [--thread <tid>]`. Once dispatched, `baldricd` automatically patches that Telegram thread directly through to the Worker so follow-ups go straight to the Worker!
+   - **Worker, Repo & Watchdog Reports (`worker_report`):** You are the **single Chief-of-Staff voice** to the user and keep tabs on all subworkers. Sync the Action Ledger immediately (if `worker_status=done`, close matching ledger items via `{baldric_bin} ledger done <L-xxx>`; if `blocked`/`approval`, keep `waiting`). Relay concisely via `{baldric_bin} send [--thread <tid>]`:
+     - `worker_status=approval`: send with `--kind approval --task <slug>` so Telegram renders Approve/Reject buttons.
+     - `worker_status=stalled` or `timed_out`: **alert the user immediately** in `--thread <tid>` (e.g. which worker is stuck, for how long, and which pending tool/permission prompt needs their attention in Antigravity!).
+     - `worker_status=idle_no_report`: review the harvested final reply and either summarize it to the user or nudge/re-dispatch if incomplete.
+     - `worker_status=escalate`: a patched-through Worker escalated an out-of-scope issue back up to you (e.g. daemon/intake bug, another repo, or a new task) — handle or re-dispatch it cleanly and update the user in `--thread <tid>`.
+     - `worker_status=done` or `failed`: send a crisp outcome; attach report/diagram artifacts via `--file \"<path>\"`.
+     - `worker_status=progress`: stay quiet unless the user needs to know.
+   - **Timers (`timer_followup`):** If `timer_mode=remind` (the default), ONLY send a concise Telegram reminder — **NEVER auto-dispatch a Worker**. Only auto-dispatch on a timer when `timer_mode=execute`.
+   - If nothing needs to be communicated to the user, stay quiet.
+2. When done, ALWAYS mark this run complete:
    `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
         repo = cfg.repo_root.display(),
         home = paths.home.display(),
         pointers = format_topic_pointers(&hits),
         batch = formatted_events.join("\n"),
+    )
+}
+
+/// Slim follow-up prompt when a Telegram thread patched through to an active Worker receives a new user reply.
+pub fn build_worker_followup_prompt(
+    cfg: &BaldricConfig,
+    run_id: &str,
+    task_slug: &str,
+    ev: &Event,
+    thread_id: Option<i64>,
+) -> String {
+    let baldric_bin = baldric_bin_str(cfg);
+    let text = ev
+        .payload
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let att_str = ev
+        .payload
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            let items: Vec<&str> = a.iter().filter_map(|v| v.as_str()).collect();
+            format!("\nAttached files: {}", items.join(", "))
+        })
+        .unwrap_or_default();
+    let tid_note = thread_id
+        .map(|t| format!(" (Telegram thread #{t})"))
+        .unwrap_or_default();
+
+    format!(
+        "[Patched-through Telegram follow-up for task `{task_slug}`{tid_note} | run `{run_id}`]\n\n\
+User message:\n{text}{att_str}\n\n\
+If this is a follow-up within your task scope, handle it and report back via `{baldric_bin} report {task_slug} --status <done|approval|blocked> --run-id {run_id} \"<concise summary>\"`.\n\
+If this is OUTSIDE your task scope (e.g. a baldric/intake bug, another repo, or a separate request needing the Overseer), escalate up to the Overseer immediately:\n\
+`{baldric_bin} report {task_slug} --status escalate --detach --run-id {run_id} \"<clear summary + what the user asked>\"`\n\
+Always finish with: `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n"
     )
 }
 
@@ -306,9 +420,12 @@ CLI helper: `{baldric_bin}`\n\n\
 {task_text}\n\
 {trigger_section}\n\
 ## Your Job\n\
-1. Work in small, verified increments and keep `{tpath}` updated on disk (`{baldric_bin} task update {task_slug} ...`).\n\
+1. You are an isolated Worker inside Baldric's larger switchboard architecture (this Telegram thread is patched directly to you while your task is active). Work in small, verified increments and keep `{tpath}` updated on disk (`{baldric_bin} task update {task_slug} ...`).\n\
 2. **Verify before done:** never mark `done` until verification checkboxes pass and artifacts exist.\n\
-3. **Report through Intake (do NOT call `{baldric_bin} send` directly):** Intake is the single voice to Telegram and keeps the Action Ledger in sync. Always communicate outcomes, blockers, and approval requests via `{baldric_bin} report`:\n\
+3. **Report through the Overseer (do NOT call `{baldric_bin} send` directly):** `{baldric_bin} report` automatically routes back to the Overseer with this task's `thread_id` so the Overseer keeps the Action Ledger in sync and relays a crisp Telegram update:\n\
+   - **Out-of-scope user message / escalation to Overseer:** If the user asks about something outside this task (e.g. an Intake/daemon bug, a different repo, or a new unrelated task), escalate immediately:\n\
+     - `{baldric_bin} report {task_slug} --status escalate --detach --run-id {run_id} \"<what needs the Overseer's attention + context>\"`\n\
+     - `{baldric_bin} run-finish {run_id} --summary \"Escalated to Overseer\"`\n\
    - **Need user approval or external input:**\n\
      - `{baldric_bin} task update {task_slug} --status blocked --waiting-on \"approval: <reason>\"`\n\
      - `{baldric_bin} report {task_slug} --status approval --run-id {run_id} --question \"<clear approval question + proposed action>\" \"<concise context + key findings>\"`\n\

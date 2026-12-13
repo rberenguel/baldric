@@ -400,6 +400,14 @@ impl TaskDoc {
         if c.is_empty() { "standard".into() } else { c }
     }
 
+    pub fn thread_id(&self) -> Option<i64> {
+        match self.meta.get("thread_id") {
+            Some(Value::Number(n)) => n.as_i64(),
+            Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
     pub fn artifacts(&self) -> Vec<String> {
         self.meta
             .get("artifacts")
@@ -429,6 +437,7 @@ impl TaskDoc {
             "complexity",
             "model_tier",
             "conversation_id",
+            "thread_id",
             "waiting_on",
             "next_check",
             "created_at",
@@ -584,6 +593,7 @@ pub struct CreateTaskOpts<'a> {
     pub slug: Option<&'a str>,
     pub complexity: &'a str,
     pub model_tier: &'a str,
+    pub thread_id: Option<i64>,
     pub waiting_on: &'a str,
     pub next_check: &'a str,
     pub verification_steps: Vec<String>,
@@ -636,6 +646,9 @@ pub fn create_task(paths: &BaldricPaths, opts: &CreateTaskOpts<'_>) -> Result<Ta
     meta.insert("complexity".into(), Value::String(opts.complexity.to_string()));
     meta.insert("model_tier".into(), Value::String(opts.model_tier.to_string()));
     meta.insert("conversation_id".into(), Value::String(String::new()));
+    if let Some(tid) = opts.thread_id {
+        meta.insert("thread_id".into(), Value::Number(tid.into()));
+    }
     meta.insert("waiting_on".into(), Value::String(opts.waiting_on.to_string()));
     meta.insert("next_check".into(), Value::String(opts.next_check.to_string()));
     meta.insert("created_at".into(), Value::String(now.clone()));
@@ -1097,6 +1110,7 @@ mod tests {
                 slug: None,
                 complexity: "medium",
                 model_tier: "gemini-4-neon-medium",
+                thread_id: None,
                 waiting_on: "",
                 next_check: "",
                 verification_steps: vec!["cargo test passes".into()],

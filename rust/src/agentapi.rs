@@ -69,6 +69,12 @@ pub trait AgentDispatcher {
 
     fn get_run_state(&self, conversation_id: &str) -> Option<String>;
 
+    /// Returns `(run_state, update_time_iso)` from ConversationService/GetConversation.
+    fn get_conversation_status(&self, conversation_id: &str) -> Option<(String, String)> {
+        self.get_run_state(conversation_id)
+            .map(|st| (st, String::new()))
+    }
+
     fn list_conversations(&self, page_size: usize, include_archived: bool) -> Vec<Value>;
 }
 
@@ -107,6 +113,23 @@ pub fn extract_conversation_id(text: &str) -> String {
 pub struct AntigravityDispatcher {
     pub agentapi_bin: String,
     pub project_id: String,
+}
+
+pub fn build_send_message_as_user_args(
+    conversation_id: &str,
+    content: &str,
+    model: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["send-message".to_string(), "--as-user".to_string()];
+    if let Some(m) = model {
+        if !m.trim().is_empty() {
+            args.push(format!("--model={}", m.trim()));
+        }
+    }
+    args.push("--".to_string());
+    args.push(conversation_id.to_string());
+    args.push(content.to_string());
+    args
 }
 
 impl AntigravityDispatcher {
@@ -287,16 +310,9 @@ impl AgentDispatcher for AntigravityDispatcher {
         title: &str,
     ) -> DispatchResult {
         let mut cmd = Command::new(&self.agentapi_bin);
-        cmd.arg("send-message").arg("--as-user");
-        if let Some(m) = model {
-            if !m.trim().is_empty() {
-                cmd.arg(format!("--model={}", m.trim()));
-            }
+        for arg in build_send_message_as_user_args(conversation_id, content, model) {
+            cmd.arg(arg);
         }
-        if !title.is_empty() {
-            cmd.arg(format!("--title={title}"));
-        }
-        cmd.arg("--").arg(conversation_id).arg(content);
 
         match cmd.output() {
             Ok(out) => {
@@ -332,6 +348,11 @@ impl AgentDispatcher for AntigravityDispatcher {
     }
 
     fn get_run_state(&self, conversation_id: &str) -> Option<String> {
+        self.get_conversation_status(conversation_id)
+            .map(|(st, _)| st)
+    }
+
+    fn get_conversation_status(&self, conversation_id: &str) -> Option<(String, String)> {
         if conversation_id.is_empty() {
             return None;
         }
@@ -344,10 +365,16 @@ impl AgentDispatcher for AntigravityDispatcher {
             .send_json(json!({"conversationId": conversation_id}))
             .ok()?;
         let parsed: Value = resp.into_json().ok()?;
-        parsed
+        let run_state = parsed
             .pointer("/state/runState")
+            .and_then(|v| v.as_str())?
+            .to_string();
+        let update_time = parsed
+            .pointer("/state/updateTime")
             .and_then(|v| v.as_str())
-            .map(str::to_string)
+            .unwrap_or("")
+            .to_string();
+        Some((run_state, update_time))
     }
 
     fn list_conversations(&self, page_size: usize, include_archived: bool) -> Vec<Value> {
@@ -372,5 +399,19 @@ impl AgentDispatcher for AntigravityDispatcher {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_send_message_as_user_args;
+
+    #[test]
+    fn send_message_as_user_omits_title_flag() {
+        let args = build_send_message_as_user_args("conv-123", "hello", Some("gemini-4-neon-medium"));
+        assert!(args.iter().any(|a| a == "--as-user"));
+        assert!(args.iter().any(|a| a == "--model=gemini-4-neon-medium"));
+        assert!(!args.iter().any(|a| a.starts_with("--title")));
+        assert_eq!(&args[args.len() - 3..], ["--", "conv-123", "hello"]);
     }
 }

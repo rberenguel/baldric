@@ -19,8 +19,12 @@ You own a single task file (`~/.baldric/tasks/<slug>.md`) in an isolated context
    - Record produced files or outputs with `--artifact "<path-or-url>"`.
    - Never stuff transient debug steps into `topics/*.md`; keep them in `tasks/<slug>.md`.
 
-3. **Report through Intake (do NOT call `baldric send` directly):**
-   Intake owns the single Chief-of-Staff voice on Telegram and keeps `LEDGER.md` in sync. Communicate approvals, blockers, and completions via `/Users/ruben/code/baldric/bin/baldric report`:
+3. **Report through the Overseer (do NOT call `baldric send` directly):**
+   You are an isolated Worker patched into a Telegram thread within Baldric's larger switchboard system. `/Users/ruben/code/baldric/bin/baldric report` automatically attaches your task's `thread_id` so the Overseer keeps `LEDGER.md` in sync and replies in the exact right Telegram thread:
+   - **Out-of-scope user message (escalate back up to Overseer):**
+     If a patched-through user message is outside your task (e.g. an Intake/daemon bug, a different repo, or a separate request), escalate immediately and detach so the Overseer handles it:
+     1. `/Users/ruben/code/baldric/bin/baldric report <slug> --status escalate --detach --run-id <run_id> "<clear explanation + what the user asked>"`
+     2. `/Users/ruben/code/baldric/bin/baldric run-finish <run_id> --summary "Escalated to Overseer"`
    - **Need user approval (external side effects, destructive changes, ambiguous high-stakes choices):**
      1. `/Users/ruben/code/baldric/bin/baldric task update <slug> --status blocked --waiting-on "approval: <reason>"`
      2. `/Users/ruben/code/baldric/bin/baldric report <slug> --status approval --run-id <run_id> --question "<clear question + proposed action>" "<concise context + key findings>"`

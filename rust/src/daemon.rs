@@ -1,19 +1,21 @@
 //! `baldricd`: Always-on local router daemon (Telegram + queue/ + timers + single-worker dispatch + outbox).
 
 use anyhow::Result;
+use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 use crate::agentapi::{AgentDispatcher, AntigravityDispatcher};
-use crate::config::BaldricConfig;
-use crate::db::{format_iso, utc_now, utc_now_iso, BaldricDB, Event, LedgerUpdate, ProjectStateUpdate};
+use crate::config::{expand_tilde, home_dir, BaldricConfig};
+use crate::db::{format_iso, parse_iso, utc_now, utc_now_iso, BaldricDB, Event, LedgerUpdate, ProjectStateUpdate};
 use crate::ingest::run_deterministic_ingest;
 use crate::ledger::{format_ledger_telegram, ledger_maintenance, parse_duration, render_ledger_markdown};
 use crate::locks::is_locked;
@@ -24,13 +26,268 @@ use crate::memory::{
 };
 use crate::projects::{
     extract_latest_assistant_reply, format_projects_telegram, format_tracked_projects_telegram,
-    scan_antigravity_conversations, scan_code_projects,
+    inspect_transcript_liveness, scan_antigravity_conversations, scan_code_projects,
 };
 use crate::prompts::{
-    build_brief_prompt, build_dreamer_prompt, build_ingest_prompt, build_intake_prompt,
-    build_weekly_review_prompt, build_worker_prompt,
+    build_brief_prompt, build_dreamer_prompt, build_ingest_prompt, build_intake_followup_prompt,
+    build_intake_prompt, build_weekly_review_prompt, build_worker_followup_prompt,
+    build_worker_prompt,
 };
 use crate::telegram::{approval_inline_keyboard, TelegramClient, TelegramTransport};
+
+const HANDOFF_DIR_NAME: &str = ".baldric-handoff";
+const HANDOFF_MAX_AGE_SECS: u64 = 24 * 3600;
+
+/// Ensure `entry` (e.g. `.baldric-handoff/`) is listed in `<repo_path>/.git/info/exclude`
+/// so both git and colocated jj ignore staged handoff files without touching tracked `.gitignore`.
+pub fn ensure_git_info_exclude(repo_path: &Path, entry: &str) -> Result<()> {
+    let git_entry = repo_path.join(".git");
+    let git_dir = if git_entry.is_dir() {
+        git_entry
+    } else if git_entry.is_file() {
+        let content = fs::read_to_string(&git_entry).unwrap_or_default();
+        if let Some(rest) = content.trim().strip_prefix("gitdir:") {
+            let rel = Path::new(rest.trim());
+            if rel.is_absolute() {
+                rel.to_path_buf()
+            } else {
+                repo_path.join(rel)
+            }
+        } else {
+            return Ok(());
+        }
+    } else {
+        return Ok(());
+    };
+
+    let info_dir = git_dir.join("info");
+    fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    let trimmed_entry = entry.trim();
+    let bare_entry = trimmed_entry.trim_end_matches('/');
+    let already = existing.lines().any(|line| {
+        let l = line.trim();
+        l == trimmed_entry || l == bare_entry
+    });
+    if already {
+        return Ok(());
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(trimmed_entry);
+    updated.push('\n');
+    fs::write(&exclude_path, updated)?;
+    Ok(())
+}
+
+/// Remove files/directories inside `handoff_dir` older than `max_age`.
+pub fn prune_stale_handoffs(handoff_dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(handoff_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(elapsed) = modified.elapsed() else {
+            continue;
+        };
+        if elapsed > max_age {
+            let ok = if meta.is_dir() {
+                fs::remove_dir_all(&path).is_ok()
+            } else {
+                fs::remove_file(&path).is_ok()
+            };
+            if ok {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn sanitize_handoff_filename(src: &Path) -> String {
+    let raw = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let mut clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    clean = clean.trim_start_matches('.').to_string();
+    if clean.is_empty() {
+        "file".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Stage explicit `--file` attachments and any out-of-workspace `~/.gemini/antigravity/brain/...`
+/// or `~/.baldric/...` paths referenced in `ask` into `<repo_path>/.baldric-handoff/`.
+/// Rewrites occurrences of staged source paths in `ask` to their new in-workspace paths.
+pub fn stage_repo_handoff(
+    repo_path: &Path,
+    ask: &str,
+    explicit_files: &[String],
+    brain_dir: &Path,
+    baldric_home: &Path,
+) -> (String, Vec<PathBuf>) {
+    let handoff_dir = repo_path.join(HANDOFF_DIR_NAME);
+    if handoff_dir.is_dir() {
+        let _ = prune_stale_handoffs(&handoff_dir, Duration::from_secs(HANDOFF_MAX_AGE_SECS));
+    }
+
+    let canon_repo = fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let mut staged_map: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut staged_list: Vec<PathBuf> = Vec::new();
+    let mut handoff_prepared = false;
+
+    let mut stage_one = |src: &Path| -> Option<PathBuf> {
+        if !src.is_file() {
+            return None;
+        }
+        let canon_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        if canon_src.starts_with(&canon_repo) {
+            if !staged_list.iter().any(|p| p == &canon_src) {
+                staged_list.push(canon_src.clone());
+            }
+            return Some(canon_src);
+        }
+        if let Some(existing) = staged_map.get(&canon_src) {
+            return Some(existing.clone());
+        }
+        if !handoff_prepared {
+            if fs::create_dir_all(&handoff_dir).is_err() {
+                return None;
+            }
+            let _ = ensure_git_info_exclude(repo_path, ".baldric-handoff/");
+            handoff_prepared = true;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let short_id = &Uuid::new_v4().simple().to_string()[..6];
+        let clean_name = sanitize_handoff_filename(&canon_src);
+        let dest = handoff_dir.join(format!("{ts}-{short_id}-{clean_name}"));
+        if fs::copy(&canon_src, &dest).is_err() {
+            return None;
+        }
+        staged_map.insert(canon_src, dest.clone());
+        staged_list.push(dest.clone());
+        Some(dest)
+    };
+
+    let mut rewritten = ask.to_string();
+
+    // 1. Stage explicit --file attachments
+    for raw in explicit_files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = expand_tilde(trimmed);
+        if let Some(dest) = stage_one(&expanded) {
+            let dest_str = dest.to_string_lossy().to_string();
+            if rewritten.contains(trimmed) {
+                rewritten = rewritten.replace(trimmed, &dest_str);
+            }
+            let exp_str = expanded.to_string_lossy().to_string();
+            if exp_str != trimmed && rewritten.contains(&exp_str) {
+                rewritten = rewritten.replace(&exp_str, &dest_str);
+            }
+        }
+    }
+
+    // 2. Fallback safety net: auto-detect any brain/ or ~/.baldric/ paths mentioned in ask text
+    let mut prefixes: Vec<String> = vec![
+        "~/.gemini/antigravity/brain/".to_string(),
+        "~/.baldric/".to_string(),
+    ];
+    let hd = home_dir();
+    let default_brain = hd.join(".gemini/antigravity/brain");
+    let default_baldric = hd.join(".baldric");
+    for base in [
+        brain_dir.to_path_buf(),
+        baldric_home.to_path_buf(),
+        default_brain,
+        default_baldric,
+    ] {
+        for cand in [Some(base.clone()), fs::canonicalize(&base).ok()]
+            .into_iter()
+            .flatten()
+        {
+            let mut s = cand.to_string_lossy().to_string();
+            if !s.is_empty() {
+                if !s.ends_with('/') {
+                    s.push('/');
+                }
+                if !prefixes.iter().any(|p| p == &s) {
+                    prefixes.push(s);
+                }
+            }
+        }
+    }
+    prefixes.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    let alt = prefixes
+        .iter()
+        .map(|p| regex::escape(p))
+        .collect::<Vec<_>>()
+        .join("|");
+    if let Ok(re) = Regex::new(&format!(r#"(?:{alt})[^\s'"`<>()\[\]]+"#)) {
+        let mut matches: Vec<String> = re
+            .find_iter(&rewritten)
+            .map(|m| m.as_str().to_string())
+            .collect();
+        matches.sort_by_key(|b| std::cmp::Reverse(b.len()));
+        matches.dedup();
+
+        for raw_match in matches {
+            let mut candidate = raw_match.as_str();
+            let mut resolved_file: Option<(String, PathBuf)> = None;
+            loop {
+                let p = expand_tilde(candidate);
+                if p.is_file() {
+                    resolved_file = Some((candidate.to_string(), p));
+                    break;
+                }
+                if let Some(stripped) =
+                    candidate.strip_suffix(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+                {
+                    if stripped.is_empty() {
+                        break;
+                    }
+                    candidate = stripped;
+                } else {
+                    break;
+                }
+            }
+            if let Some((matched_tok, src_path)) = resolved_file {
+                if let Some(dest) = stage_one(&src_path) {
+                    let dest_str = dest.to_string_lossy().to_string();
+                    rewritten = rewritten.replace(&matched_tok, &dest_str);
+                }
+            }
+        }
+    }
+
+    (rewritten, staged_list)
+}
 
 pub fn extract_forward_origin(msg: &Value) -> String {
     if let Some(origin) = msg.get("forward_origin").and_then(|v| v.as_object()) {
@@ -223,16 +480,55 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if text.is_empty() {
+            let attachments = self.download_telegram_attachments(msg);
+            if text.is_empty() && attachments.is_empty() {
                 continue;
             }
-            ingested += self.handle_telegram_text(uid, text, msg)?;
+            ingested += self.handle_telegram_message(uid, text, &attachments, msg)?;
         }
 
         if max_uid >= offset {
             self.db.set_kv("telegram_offset", &(max_uid + 1).to_string())?;
         }
         Ok(ingested)
+    }
+
+    fn download_telegram_attachments(&self, msg: &Value) -> Vec<String> {
+        let mut downloaded = Vec::new();
+        let inbox_dir = self.cfg.paths().inbox_dir();
+
+        if let Some(photos) = msg.get("photo").and_then(|v| v.as_array()) {
+            if let Some(file_id) = photos
+                .last()
+                .and_then(|p| p.get("file_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                match self
+                    .telegram
+                    .download_file(file_id, &inbox_dir, Some("photo.jpg"))
+                {
+                    Ok(path) => downloaded.push(path.to_string_lossy().to_string()),
+                    Err(e) => eprintln!("[baldricd] Telegram photo download error: {e}"),
+                }
+            }
+        }
+
+        if let Some(doc) = msg.get("document").and_then(|v| v.as_object()) {
+            if let Some(file_id) = doc
+                .get("file_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let suggested = doc.get("file_name").and_then(|v| v.as_str());
+                match self.telegram.download_file(file_id, &inbox_dir, suggested) {
+                    Ok(path) => downloaded.push(path.to_string_lossy().to_string()),
+                    Err(e) => eprintln!("[baldricd] Telegram document download error: {e}"),
+                }
+            }
+        }
+
+        downloaded
     }
 
     pub fn handle_callback_query(&mut self, update_id: i64, cb: &Value) -> Result<usize> {
@@ -284,7 +580,13 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         Ok(0)
     }
 
-    fn handle_telegram_text(&mut self, update_id: i64, text: &str, raw_msg: &Value) -> Result<usize> {
+    fn handle_telegram_message(
+        &mut self,
+        update_id: i64,
+        text: &str,
+        attachments: &[String],
+        raw_msg: &Value,
+    ) -> Result<usize> {
         let lower = text.to_lowercase();
         let cmd_dedup = format!("cmd:{update_id}");
         let thread_id = raw_msg.get("message_thread_id").and_then(|v| v.as_i64());
@@ -323,7 +625,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             } else {
                 let mut lines = vec!["**Bound Telegram Threads**".to_string()];
                 for th in threads {
-                    let target = if th.kind == "repo" && !th.repo_name.is_empty() {
+                    let mut target = if th.kind == "repo" && !th.repo_name.is_empty() {
                         let cid_short: String = th.conversation_id.chars().take(8).collect();
                         if cid_short.is_empty() {
                             format!("repo `{}` (new conv)", th.repo_name)
@@ -335,6 +637,9 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                     } else {
                         th.kind.clone()
                     };
+                    if !th.active_task_slug.is_empty() {
+                        target.push_str(&format!(" | patched worker `{}`", th.active_task_slug));
+                    }
                     lines.push(format!(
                         "- **{}** (`#{}`) → {}",
                         th.title, th.thread_id, target
@@ -360,6 +665,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 - `/threads` — list bound Telegram threads (0 tokens)\n\
 - `/thread <repo|topic:slug|name>` — create a Telegram thread (binds repo if tracked, else binds memory topic)\n\
 - `/bind <repo|topic:slug|name>` / `/unbind` — bind or unbind current thread (0 tokens)\n\
+- `/reset` (or `/new`) — start a fresh conversation context for this thread (0 tokens)\n\
 - `/repo <name> [--new] <ask>` — send an instruction to another repo's workspace\n\
 - `/tasks` — active tasks (0 tokens)\n\
 - `/status` — daemon, ledger, queue & memory health (0 tokens)\n\
@@ -597,6 +903,32 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             return Ok(0);
         }
 
+        if cmd_word == "/reset" || cmd_word == "/new" {
+            let arg = text
+                .split_once(char::is_whitespace)
+                .map(|x| x.1.trim().to_lowercase())
+                .unwrap_or_default();
+            let th_opt = match thread_id {
+                Some(tid) => self.db.get_telegram_thread(tid)?,
+                None => None,
+            };
+            let reply = if arg == "overseer" {
+                let _ = self.db.delete_kv("overseer_session")?;
+                "Reset centralized **Baldric Overseer** session. Next message will start a fresh Overseer conversation.".into()
+            } else if let Some(th) = th_opt.as_ref().filter(|t| t.kind == "repo") {
+                let _ = self.db.clear_telegram_thread_conversation(th.thread_id)?;
+                format!("Reset repo conversation for thread `#{}` (binding kept). Next message will open a fresh workspace conversation.", th.thread_id)
+            } else if let Some(th) = th_opt.as_ref().filter(|t| !t.active_task_slug.is_empty()) {
+                let _ = self.db.clear_telegram_thread_active_task(th.thread_id)?;
+                format!("Detached worker `{}` from thread `#{}`. Messages here now go back to the **Baldric Overseer**.", th.active_task_slug, th.thread_id)
+            } else {
+                let _ = self.db.delete_kv("overseer_session")?;
+                "Reset centralized **Baldric Overseer** session. Next message will start a fresh Overseer conversation.".into()
+            };
+            self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+            return Ok(0);
+        }
+
         if cmd_word == "/repo" && has_args {
             let rest = text
                 .split_once(char::is_whitespace)
@@ -623,6 +955,9 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 });
                 if let Some(tid) = thread_id {
                     payload["thread_id"] = json!(tid);
+                }
+                if !attachments.is_empty() {
+                    payload["files"] = json!(attachments);
                 }
                 let eid = self.db.enqueue_event(
                     "telegram",
@@ -882,6 +1217,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                         slug: None,
                         complexity,
                         model_tier: &model_tier,
+                        thread_id,
                         waiting_on: "",
                         next_check: "",
                         verification_steps: Vec::new(),
@@ -933,26 +1269,50 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             }
         }
 
-        // Auto-route repo-bound threads directly to that repo; tag topic-bound threads with topic_slug
+        // Optional escape hatch: `@overseer ...` or `/overseer ...` bypasses repo/worker patch-through
+        let (bypass_patch, clean_text) = if cmd_word == "/overseer" || cmd_word == "@overseer" {
+            let rest = text
+                .split_once(char::is_whitespace)
+                .map(|x| x.1.trim())
+                .unwrap_or("");
+            (true, if rest.is_empty() { text } else { rest })
+        } else {
+            (false, text)
+        };
+
+        // Auto-route repo-bound threads to repo; patch worker-bound threads directly to their Worker;
+        // tag topic-bound threads with topic_slug + thread_title for the Overseer.
         let mut bound_topic_slug: Option<String> = None;
+        let mut thread_title: Option<String> = None;
         if let Some(tid) = thread_id {
             if let Some(th) = self.db.get_telegram_thread(tid)? {
-                if th.kind == "repo" && !th.repo_name.is_empty() {
-                    let model = if let Some(hint) = detect_complexity_hint(text) {
+                if !th.title.is_empty() {
+                    thread_title = Some(th.title.clone());
+                }
+                if !bypass_patch && th.kind == "repo" && !th.repo_name.is_empty() {
+                    let effective_text = if clean_text.is_empty() {
+                        "See attached file(s)."
+                    } else {
+                        clean_text
+                    };
+                    let model = if let Some(hint) = detect_complexity_hint(effective_text) {
                         self.cfg.model_for_complexity(hint)
                     } else if !th.model_override.is_empty() {
                         th.model_override.clone()
                     } else {
                         self.cfg.model_for_complexity("medium")
                     };
-                    let payload = json!({
+                    let mut payload = json!({
                         "repo_name": th.repo_name,
-                        "text": text,
+                        "text": effective_text,
                         "force_new": false,
                         "model": model,
                         "thread_id": tid,
                         "message_id": raw_msg.get("message_id"),
                     });
+                    if !attachments.is_empty() {
+                        payload["files"] = json!(attachments);
+                    }
                     let eid = self.db.enqueue_event(
                         "telegram",
                         "repo_dispatch",
@@ -963,19 +1323,78 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                         6,
                     )?;
                     return Ok(usize::from(eid.is_some()));
-                } else if th.kind == "topic" && !th.topic_slug.is_empty() {
+                }
+                if !bypass_patch && !th.active_task_slug.is_empty() {
+                    let task_file = self
+                        .cfg
+                        .paths()
+                        .tasks_dir()
+                        .join(format!("{}.md", th.active_task_slug));
+                    let should_patch = if task_file.is_file() {
+                        match parse_task_file(&task_file) {
+                            Ok(doc) => !(th.kind == "topic" && doc.status() == "done"),
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if should_patch {
+                        let effective_text = if clean_text.is_empty() {
+                            format!("(attached file: {})", attachments.join(", "))
+                        } else {
+                            clean_text.to_string()
+                        };
+                        let mut payload = json!({
+                            "task_slug": th.active_task_slug,
+                            "followup": true,
+                            "text": effective_text,
+                            "thread_id": tid,
+                            "message_id": raw_msg.get("message_id"),
+                        });
+                        if !attachments.is_empty() {
+                            payload["attachments"] = json!(attachments);
+                        }
+                        if let Some(hint) = detect_complexity_hint(&effective_text) {
+                            payload["model"] = Value::String(self.cfg.model_for_complexity(hint));
+                        }
+                        let eid = self.db.enqueue_event(
+                            "telegram",
+                            "task_dispatch",
+                            &payload,
+                            Some(&format!("tg:{update_id}")),
+                            Some(&th.active_task_slug),
+                            None,
+                            6,
+                        )?;
+                        return Ok(usize::from(eid.is_some()));
+                    } else {
+                        let _ = self.db.clear_telegram_thread_active_task(tid)?;
+                    }
+                }
+                if th.kind == "topic" && !th.topic_slug.is_empty() {
                     bound_topic_slug = Some(slugify(&th.topic_slug));
                 }
             }
         }
 
+        let effective_text = if clean_text.is_empty() {
+            format!("(attached file: {})", attachments.join(", "))
+        } else {
+            clean_text.to_string()
+        };
         let mut payload = json!({
-            "text": text,
+            "text": effective_text,
             "message_id": raw_msg.get("message_id"),
             "date": raw_msg.get("date"),
         });
+        if !attachments.is_empty() {
+            payload["attachments"] = json!(attachments);
+        }
         if let Some(tid) = thread_id {
             payload["thread_id"] = json!(tid);
+        }
+        if let Some(ttitle) = thread_title {
+            payload["thread_title"] = Value::String(ttitle);
         }
         if let Some(tslug) = bound_topic_slug {
             payload["topic_slug"] = Value::String(tslug);
@@ -1223,25 +1642,229 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         Ok(fired.len())
     }
 
-    // --- Step 4: Run Reconciliation ---
+    // --- Step 4: Run Reconciliation & 0-Token Subworker Watchdog ---
 
     pub fn reconcile_runs(&self) -> Result<usize> {
         let mut finished = 0;
-        for run in self.db.active_runs(None)? {
-            if let Some(cid) = run.conversation_id.as_deref().filter(|s| !s.is_empty()) {
-                if self.dispatcher.get_run_state(cid).as_deref() == Some("RUN_STATE_IDLE") {
-                    self.db
-                        .finish_run(&run.id, "done", "reconciled idle via ConversationService")?;
-                    if run.role == "repo_worker" {
-                        self.harvest_repo_worker_report(&run.id, cid, run.task_slug.as_deref())?;
-                    }
-                    finished += 1;
+        let active_before = self.db.active_runs(None)?;
+        let now_dt = utc_now();
+
+        for run in &active_before {
+            let Some(cid) = run.conversation_id.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some((run_state, update_time)) = self.dispatcher.get_conversation_status(cid) else {
+                continue;
+            };
+
+            if run_state == "RUN_STATE_IDLE" {
+                self.db
+                    .finish_run(&run.id, "done", "reconciled idle via ConversationService")?;
+                if run.role == "repo_worker" {
+                    self.harvest_repo_worker_report(&run.id, cid, run.task_slug.as_deref())?;
+                } else if run.role == "worker"
+                    && !self.db.has_worker_report_for_run(
+                        &run.id,
+                        run.task_slug.as_deref(),
+                        &run.started_at,
+                    )?
+                {
+                    self.harvest_silent_worker_idle(run, cid)?;
+                }
+                finished += 1;
+            } else if run_state == "RUN_STATE_RUNNING"
+                && matches!(run.role.as_str(), "worker" | "repo_worker")
+                && self.cfg.worker_stall_sec > 0
+            {
+                self.check_worker_stall(run, cid, &update_time, now_dt)?;
+            }
+        }
+
+        let expired_ids = self.db.expire_stale_runs(self.cfg.run_timeout_sec)?;
+        for exp_id in &expired_ids {
+            if let Some(run) = active_before.iter().find(|r| &r.id == exp_id) {
+                if matches!(run.role.as_str(), "worker" | "repo_worker") {
+                    self.emit_worker_timeout_alert(run)?;
                 }
             }
         }
-        let expired = self.db.expire_stale_runs(self.cfg.run_timeout_sec)?;
-        finished += expired.len();
+        finished += expired_ids.len();
         Ok(finished)
+    }
+
+    fn resolve_run_thread_id(&self, run: &crate::db::Run) -> Option<i64> {
+        let kv_key = if run.role == "repo_worker" {
+            format!("repo_run:{}", run.id)
+        } else {
+            format!("worker_run:{}", run.id)
+        };
+        if let Ok(Some(raw)) = self.db.get_kv(&kv_key) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(tid) = v.get("thread_id").and_then(|x| x.as_i64()) {
+                    return Some(tid);
+                }
+            }
+        }
+        if let Some(slug) = run.task_slug.as_deref() {
+            let p = resolve_task_path(&self.cfg.paths(), slug);
+            if p.exists() {
+                if let Ok(doc) = parse_task_file(&p) {
+                    if let Some(tid) = doc.thread_id() {
+                        return Some(tid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn check_worker_stall(
+        &self,
+        run: &crate::db::Run,
+        conversation_id: &str,
+        update_time: &str,
+        now_dt: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let liveness = inspect_transcript_liveness(&self.cfg.brain_dir, conversation_id);
+        let api_age = parse_iso(update_time)
+            .or_else(|_| parse_iso(&run.started_at))
+            .map(|dt| (now_dt - dt).num_seconds().max(0))
+            .unwrap_or(0);
+        let stalled_sec = match liveness.mtime_age_sec {
+            Some(m_age) => api_age.min(m_age),
+            None => api_age,
+        };
+        if stalled_sec < self.cfg.worker_stall_sec {
+            return Ok(());
+        }
+
+        let alert_key = format!("stall_alerted:{}", run.id);
+        let marker = format!("step:{}", liveness.last_step);
+        if self.db.get_kv(&alert_key)?.as_deref() == Some(marker.as_str()) {
+            return Ok(());
+        }
+        self.db.set_kv(&alert_key, &marker)?;
+
+        let slug = run.task_slug.as_deref().unwrap_or(&run.id);
+        let thread_id = self.resolve_run_thread_id(run);
+        let mins = stalled_sec / 60;
+        let secs = stalled_sec % 60;
+        let age_str = if mins > 0 {
+            format!("{mins}m{secs:02}s")
+        } else {
+            format!("{secs}s")
+        };
+        let detail = if !liveness.pending_tool.is_empty() {
+            format!(
+                "{} `{slug}` has been stalled for {age_str} waiting on `{}` — likely waiting for a human permission/approval prompt in Antigravity.",
+                run.role, liveness.pending_tool
+            )
+        } else {
+            format!(
+                "{} `{slug}` has shown no progress for {age_str} while still RUN_STATE_RUNNING (last step {}). It may be waiting on user input or hung.",
+                run.role, liveness.last_step
+            )
+        };
+
+        let mut payload = json!({
+            "task_slug": slug,
+            "worker_role": run.role,
+            "worker_status": "stalled",
+            "conversation_id": conversation_id,
+            "stalled_sec": stalled_sec,
+            "pending_tool": liveness.pending_tool,
+            "text": detail,
+        });
+        if let Some(tid) = thread_id {
+            payload["thread_id"] = json!(tid);
+        }
+        self.db.enqueue_event(
+            "watchdog",
+            "worker_report",
+            &payload,
+            Some(&format!("watchdog_stall:{}:{}", run.id, liveness.last_step)),
+            Some(slug),
+            Some(conversation_id),
+            9,
+        )?;
+        Ok(())
+    }
+
+    fn harvest_silent_worker_idle(&self, run: &crate::db::Run, conversation_id: &str) -> Result<()> {
+        let meta_key = format!("worker_run:{}", run.id);
+        let meta: Value = self
+            .db
+            .get_kv(&meta_key)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| json!({}));
+        let prev_step = meta.get("prev_step").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let thread_id = self.resolve_run_thread_id(run);
+        let slug = run.task_slug.as_deref().unwrap_or(&run.id);
+
+        let (_new_step, reply_text) = extract_latest_assistant_reply(
+            &self.cfg.brain_dir,
+            conversation_id,
+            prev_step,
+            1500,
+        );
+        let body = if reply_text.trim().is_empty() {
+            format!(
+                "Worker `{slug}` went idle without calling `baldric report` (conv `{}`). Check if it needs input or failed silently.",
+                &conversation_id[..8.min(conversation_id.len())]
+            )
+        } else {
+            format!(
+                "Worker `{slug}` went idle without calling `baldric report`. Last assistant output:\n{reply_text}"
+            )
+        };
+        let mut payload = json!({
+            "task_slug": slug,
+            "worker_status": "idle_no_report",
+            "conversation_id": conversation_id,
+            "text": body,
+        });
+        if let Some(tid) = thread_id {
+            payload["thread_id"] = json!(tid);
+        }
+        self.db.enqueue_event(
+            "watchdog",
+            "worker_report",
+            &payload,
+            Some(&format!("watchdog_idle:{}", run.id)),
+            Some(slug),
+            Some(conversation_id),
+            8,
+        )?;
+        Ok(())
+    }
+
+    fn emit_worker_timeout_alert(&self, run: &crate::db::Run) -> Result<()> {
+        let slug = run.task_slug.as_deref().unwrap_or(&run.id);
+        let thread_id = self.resolve_run_thread_id(run);
+        let cid = run.conversation_id.as_deref().unwrap_or("");
+        let mut payload = json!({
+            "task_slug": slug,
+            "worker_role": run.role,
+            "worker_status": "timed_out",
+            "conversation_id": cid,
+            "text": format!(
+                "{} `{slug}` exceeded the {}s run timeout and was marked timed_out.",
+                run.role, self.cfg.run_timeout_sec
+            ),
+        });
+        if let Some(tid) = thread_id {
+            payload["thread_id"] = json!(tid);
+        }
+        self.db.enqueue_event(
+            "watchdog",
+            "worker_report",
+            &payload,
+            Some(&format!("watchdog_timeout:{}", run.id)),
+            Some(slug),
+            if cid.is_empty() { None } else { Some(cid) },
+            9,
+        )?;
+        Ok(())
     }
 
     fn harvest_repo_worker_report(
@@ -1413,6 +2036,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let mut task_slug = initial_slug.to_string();
         let mut complexity = "standard".to_string();
         let mut conv_id = ev.conversation_id.clone().unwrap_or_default();
+        let mut thread_id = ev.payload.get("thread_id").and_then(|v| v.as_i64());
         let mut model_override = ev
             .payload
             .get("model")
@@ -1425,6 +2049,9 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             complexity = doc.complexity();
             if conv_id.is_empty() {
                 conv_id = doc.meta_str("conversation_id");
+            }
+            if thread_id.is_none() {
+                thread_id = doc.thread_id();
             }
             if model_override.is_none() {
                 let mt = doc.meta_str("model_tier");
@@ -1450,24 +2077,42 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             return Ok(None);
         }
 
-        let prompt = build_worker_prompt(&self.cfg, &self.db, &run_id, &task_slug, Some(&claimed[0]));
-        let force_new = ev
+        let is_followup = claimed[0]
+            .payload
+            .get("followup")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let force_new = claimed[0]
             .payload
             .get("force_new_conversation")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let mut prev_step: i64 = -1;
         let mut res = if !conv_id.is_empty() && !force_new {
-            Some(
-                self.dispatcher
-                    .send_message(&conv_id, &prompt, &format!("Resume task {task_slug}")),
-            )
+            let (cur_step, _) =
+                extract_latest_assistant_reply(&self.cfg.brain_dir, &conv_id, -1, 100);
+            prev_step = cur_step;
+            let resume_prompt = if is_followup {
+                build_worker_followup_prompt(&self.cfg, &run_id, &task_slug, &claimed[0], thread_id)
+            } else {
+                build_worker_prompt(&self.cfg, &self.db, &run_id, &task_slug, Some(&claimed[0]))
+            };
+            Some(self.dispatcher.send_message_as_user(
+                &conv_id,
+                &resume_prompt,
+                Some(&model),
+                &format!("Resume task {task_slug}"),
+            ))
         } else {
             None
         };
         if res.as_ref().map(|r| !r.ok).unwrap_or(true) {
+            prev_step = -1;
+            let full_prompt =
+                build_worker_prompt(&self.cfg, &self.db, &run_id, &task_slug, Some(&claimed[0]));
             res = Some(self.dispatcher.new_conversation(
-                &prompt,
+                &full_prompt,
                 &model,
                 &format!("baldric worker: {task_slug}"),
                 &["baldric".into(), "worker".into(), task_slug.clone()],
@@ -1497,10 +2142,47 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 );
             }
         }
+        if let Some(tid) = thread_id {
+            let is_repo = self
+                .db
+                .get_telegram_thread(tid)?
+                .map(|th| th.kind == "repo")
+                .unwrap_or(false);
+            if !is_repo {
+                let _ = self.db.set_telegram_thread_active_task(tid, &task_slug);
+            }
+        }
+        let wmeta = json!({
+            "task_slug": task_slug,
+            "thread_id": thread_id,
+            "conversation_id": res.conversation_id,
+            "prev_step": prev_step,
+        });
+        let _ = self
+            .db
+            .set_kv(&format!("worker_run:{run_id}"), &wmeta.to_string());
         self.log_info(&format!(
-            "Dispatched worker run={run_id} task={task_slug} model={model}"
+            "Dispatched worker run={run_id} task={task_slug} model={model} thread={thread_id:?}"
         ));
         Ok(Some(run_id))
+    }
+
+    fn resolve_target_repo_path(&self, repo_name: &str) -> Option<PathBuf> {
+        if let Ok(Some(ps)) = self.db.get_project_state(repo_name) {
+            if !ps.path.trim().is_empty() {
+                let p = expand_tilde(&ps.path);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+        for root in &self.cfg.project_roots {
+            let cand = expand_tilde(root).join(repo_name);
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+        None
     }
 
     fn dispatch_repo_event(&mut self, ev: &Event, initial_repo: &str) -> Result<Option<String>> {
@@ -1583,8 +2265,45 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             return Ok(None);
         }
 
+        let explicit_files: Vec<String> = ev
+            .payload
+            .get("files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (final_ask, staged_files) =
+            if let Some(repo_path) = self.resolve_target_repo_path(&repo_name) {
+                stage_repo_handoff(
+                    &repo_path,
+                    &ask,
+                    &explicit_files,
+                    &expand_tilde(&self.cfg.brain_dir),
+                    &self.cfg.home,
+                )
+            } else {
+                (ask.clone(), Vec::new())
+            };
+
+        let files_section = if staged_files.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = staged_files
+                .iter()
+                .map(|p| format!("- `{}`", p.display()))
+                .collect();
+            format!(
+                "\n\nAttached files (staged inside this workspace — read directly with read_file):\n{}",
+                lines.join("\n")
+            )
+        };
+
         let prompt = format!(
-            "[Forwarded via Baldric from Ruben on Telegram]\n\n{ask}\n\n\
+            "[Forwarded via Baldric from Ruben on Telegram]\n\n{final_ask}{files_section}\n\n\
             (Work directly in this repository workspace and end with a concise summary of what you found or changed so Baldric can report back on Telegram.)"
         );
 
@@ -1675,6 +2394,16 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                     last_conv_title: Some(&title),
                     ..Default::default()
                 });
+                if !project_id.is_empty() {
+                    let _ = self.db.upsert_conversation_watermark(
+                        &active_cid,
+                        &title,
+                        &project_id,
+                        &utc_now_iso(),
+                        -1,
+                        "active",
+                    );
+                }
             }
         }
 
@@ -1710,14 +2439,124 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             return Ok(None);
         }
 
-        let prompt = build_intake_prompt(&self.cfg, &self.db, &run_id, &events);
+        const OVERSEER_KEY: &str = "overseer_session";
+        let dream_epoch = self.db.get_kv_or("last_dreamed_at", "never")?;
+
+        // Collect unique topic slugs referenced by topic-bound threads in this batch
+        let mut batch_topics: Vec<String> = Vec::new();
+        for ev in &events {
+            if let Some(ts) = ev
+                .payload
+                .get("topic_slug")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if !batch_topics.iter().any(|t| t == ts) {
+                    batch_topics.push(ts.to_string());
+                }
+            }
+        }
+
+        // Reuse the single centralized `baldric overseer` conversation across ALL Telegram threads,
+        // repo completions, worker reports, and timers for maximum prompt-cache reuse and continuity.
+        let existing_session: Option<Value> = self
+            .db
+            .get_kv(OVERSEER_KEY)?
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let max_turns = self.cfg.intake_max_turns.max(1);
+        let max_age_sec = self.cfg.intake_max_age_hours.max(1) * 3600;
+        let now_dt = utc_now();
+        let now_iso = format_iso(now_dt);
+
+        let reusable: Option<(String, i64, String, Vec<String>)> = existing_session.and_then(|s| {
+            let cid = s.get("conversation_id")?.as_str()?.trim().to_string();
+            if cid.is_empty() {
+                return None;
+            }
+            let turns = s.get("turns").and_then(|v| v.as_i64()).unwrap_or(0);
+            if turns >= max_turns {
+                return None;
+            }
+            let created_at = s.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+            let age_ok = parse_iso(created_at)
+                .map(|dt| (now_dt - dt).num_seconds() < max_age_sec)
+                .unwrap_or(false);
+            if !age_ok {
+                return None;
+            }
+            let sess_dream = s.get("dream_epoch").and_then(|v| v.as_str()).unwrap_or("");
+            if sess_dream != dream_epoch {
+                return None;
+            }
+            let loaded: Vec<String> = s
+                .get("loaded_topics")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((cid, turns, created_at.to_string(), loaded))
+        });
+
         let plural = if events.len() == 1 { "" } else { "s" };
-        let res = self.dispatcher.new_conversation(
-            &prompt,
-            &model,
-            &format!("baldric intake ({} event{plural})", events.len()),
-            &["baldric".into(), "intake".into()],
-        );
+        if let Some((cid, prev_turns, created_at, mut loaded_topics)) = reusable {
+            let newly_bound: Vec<String> = batch_topics
+                .iter()
+                .filter(|t| !loaded_topics.iter().any(|x| x == *t))
+                .cloned()
+                .collect();
+            let followup = build_intake_followup_prompt(
+                &self.cfg,
+                &self.db,
+                &run_id,
+                &events,
+                &newly_bound,
+            );
+            let res = self.dispatcher.send_message_as_user(
+                &cid,
+                &followup,
+                Some(&model),
+                &format!("baldric overseer ({} event{plural})", events.len()),
+            );
+            if res.ok {
+                self.db.attach_run_conversation(&run_id, &cid)?;
+                for t in newly_bound {
+                    loaded_topics.push(t);
+                }
+                let updated = json!({
+                    "conversation_id": cid,
+                    "turns": prev_turns + 1,
+                    "created_at": created_at,
+                    "last_used_at": now_iso,
+                    "dream_epoch": dream_epoch,
+                    "loaded_topics": loaded_topics,
+                });
+                self.db.set_kv(OVERSEER_KEY, &updated.to_string())?;
+                self.log_info(&format!(
+                    "Continued overseer run={run_id} conv={cid} turn={} events={}",
+                    prev_turns + 1,
+                    events.len()
+                ));
+                return Ok(Some(run_id));
+            }
+            self.log_info(&format!(
+                "Warm overseer conv={cid} rejected follow-up ({}); starting fresh overseer",
+                res.error
+            ));
+        }
+
+        // Fresh centralized Overseer bootstrap (Turn 1, rotated after max_turns/age/dreaming, or fallback)
+        let prompt = build_intake_prompt(&self.cfg, &self.db, &run_id, &events);
+        let tags = vec![
+            "baldric".to_string(),
+            "overseer".to_string(),
+            "intake".to_string(),
+        ];
+        let res = self
+            .dispatcher
+            .new_conversation(&prompt, &model, "baldric overseer", &tags);
         if !res.ok {
             self.db.requeue_run_events(&run_id)?;
             let short_err: String = res.error.chars().take(240).collect();
@@ -1726,8 +2565,20 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         }
         if !res.conversation_id.is_empty() {
             self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+            let session = json!({
+                "conversation_id": res.conversation_id,
+                "turns": 1,
+                "created_at": now_iso,
+                "last_used_at": now_iso,
+                "dream_epoch": dream_epoch,
+                "loaded_topics": batch_topics,
+            });
+            self.db.set_kv(OVERSEER_KEY, &session.to_string())?;
         }
-        self.log_info(&format!("Dispatched intake run={run_id} events={}", events.len()));
+        self.log_info(&format!(
+            "Started fresh overseer run={run_id} events={}",
+            events.len()
+        ));
         Ok(Some(run_id))
     }
 

@@ -784,6 +784,99 @@ pub fn extract_latest_assistant_reply(
     (max_step, trunc_chars(&chosen, max_chars))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptLiveness {
+    pub last_step: i64,
+    pub mtime_age_sec: Option<i64>,
+    pub pending_tool: String,
+    pub last_model_text: String,
+}
+
+/// Inspect a running conversation's transcript.jsonl for stall/permission-wait detection (0 tokens).
+/// Identifies whether the most recent step is an unanswered tool call (e.g. waiting on human approval).
+pub fn inspect_transcript_liveness(
+    brain_dir: &str,
+    conversation_id: &str,
+) -> TranscriptLiveness {
+    let transcript = expand_tilde(brain_dir)
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    if !transcript.is_file() {
+        return TranscriptLiveness::default();
+    }
+    let mtime_age_sec = mtime_secs(&transcript).map(|mt| {
+        let now_s = utc_now().timestamp() as f64;
+        (now_s - mt).max(0.0) as i64
+    });
+    let Ok(raw) = fs::read_to_string(&transcript) else {
+        return TranscriptLiveness {
+            mtime_age_sec,
+            ..Default::default()
+        };
+    };
+
+    let mut last_step = -1;
+    let mut pending_tool = String::new();
+    let mut last_model_text = String::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let step = obj.get("step_index").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if step > last_step {
+            last_step = step;
+        }
+        let source = obj.get("source").and_then(|v| v.as_str()).unwrap_or("");
+        let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if source == "MODEL" && typ == "PLANNER_RESPONSE" {
+            if let Some(c) = obj.get("content").and_then(|v| v.as_str()) {
+                let t = c.trim();
+                if !t.is_empty() {
+                    last_model_text = trunc_chars(t, 240);
+                }
+            }
+            if let Some(calls) = obj.get("tool_calls").and_then(|v| v.as_array()) {
+                if !calls.is_empty() {
+                    let names: Vec<String> = calls
+                        .iter()
+                        .filter_map(|tc| {
+                            tc.get("name")
+                                .or_else(|| tc.pointer("/function/name"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    pending_tool = if names.is_empty() {
+                        "tool_call".into()
+                    } else {
+                        names.join(", ")
+                    };
+                } else {
+                    pending_tool.clear();
+                }
+            } else {
+                pending_tool.clear();
+            }
+        } else if typ.contains("TOOL") || source == "TOOL" || typ == "USER_INPUT" {
+            pending_tool.clear();
+        }
+    }
+
+    TranscriptLiveness {
+        last_step,
+        mtime_age_sec,
+        pending_tool,
+        last_model_text,
+    }
+}
+
 pub fn render_projects_state_topic(rows: &[ProjectState], max_lines: usize) -> String {
     let mut lines = vec![
         "# Tracked Projects State".to_string(),

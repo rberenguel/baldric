@@ -133,6 +133,9 @@ impl BaldricPaths {
     pub fn logs_dir(&self) -> PathBuf {
         self.home.join("logs")
     }
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.home.join("inbox")
+    }
 
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [
@@ -146,6 +149,7 @@ impl BaldricPaths {
             self.ingest_dir(),
             self.ingest_processed_dir(),
             self.logs_dir(),
+            self.inbox_dir(),
         ] {
             fs::create_dir_all(&dir)
                 .with_context(|| format!("failed to create directory {}", dir.display()))?;
@@ -167,6 +171,9 @@ pub struct BaldricConfig {
     pub debounce_sec: f64,
     pub loop_interval_sec: f64,
     pub run_timeout_sec: i64,
+    pub worker_stall_sec: i64,
+    pub intake_max_turns: i64,
+    pub intake_max_age_hours: i64,
     pub rate_limit_window_sec: f64,
     pub rate_limit_max_messages: usize,
     pub max_preferences_lines: usize,
@@ -223,6 +230,9 @@ impl Default for BaldricConfig {
             debounce_sec: 3.0,
             loop_interval_sec: 1.0,
             run_timeout_sec: 900,
+            worker_stall_sec: 120,
+            intake_max_turns: 40,
+            intake_max_age_hours: 24,
             rate_limit_window_sec: 10.0,
             rate_limit_max_messages: 3,
             max_preferences_lines: 50,

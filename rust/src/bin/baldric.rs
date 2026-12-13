@@ -20,8 +20,8 @@ use baldric::ingest::{
 use baldric::ledger::{ledger_maintenance, parse_duration, render_ledger_markdown};
 use baldric::memory::{
     archive_done_tasks, audit_memory_health, create_task, ensure_topic_exists, init_state,
-    list_tasks, scan_dream_deltas, surface_relevant_topics, sync_index_fts, update_task,
-    write_topic, CreateTaskOpts, UpdateTaskOpts,
+    list_tasks, parse_task_file, resolve_task_path, scan_dream_deltas, surface_relevant_topics,
+    sync_index_fts, update_task, write_topic, CreateTaskOpts, UpdateTaskOpts,
 };
 use baldric::projects::{scan_antigravity_conversations, scan_code_projects};
 use baldric::render::{render_dot, render_gnuplot, render_svg, RenderOpts};
@@ -98,6 +98,9 @@ enum Cmd {
         model: Option<String>,
         #[arg(long)]
         new_conversation: bool,
+        /// Telegram message_thread_id to patch through to this Worker
+        #[arg(long)]
+        thread: Option<i64>,
     },
     /// Dispatch an instruction to another repository's Antigravity workspace
     RepoDispatch {
@@ -111,16 +114,20 @@ enum Cmd {
         /// Reply back into this Telegram message_thread_id when finished
         #[arg(long)]
         thread: Option<i64>,
+        /// Stage one or more local files into the target repo's `.baldric-handoff/` directory
+        #[arg(long = "file")]
+        files: Vec<String>,
     },
     /// Manage Telegram Threaded Mode topics and repo bindings
     Thread {
         #[command(subcommand)]
         sub: ThreadCmd,
     },
-    /// Report Worker outcome/blocker/approval back to Intake
+    /// Report Worker outcome/blocker/approval/escalation back to Overseer
     Report {
         slug: String,
         summary: String,
+        /// done | approval | blocked | progress | failed | escalate
         #[arg(long, default_value = "done")]
         status: String,
         #[arg(long)]
@@ -129,6 +136,12 @@ enum Cmd {
         artifact: Vec<String>,
         #[arg(long)]
         run_id: Option<String>,
+        /// Override Telegram message_thread_id (auto-read from tasks/<slug>.md if omitted)
+        #[arg(long)]
+        thread: Option<i64>,
+        /// Detach this Worker from the Telegram thread so future messages return to the Overseer
+        #[arg(long)]
+        detach: bool,
     },
     /// Mark an active run as completed
     RunFinish {
@@ -250,6 +263,9 @@ enum TaskCmd {
         complexity: String,
         #[arg(long)]
         model: Option<String>,
+        /// Telegram message_thread_id that originated this task
+        #[arg(long)]
+        thread: Option<i64>,
         #[arg(long, default_value = "")]
         waiting_on: String,
         #[arg(long, default_value = "")]
@@ -512,6 +528,10 @@ enum ThreadCmd {
     /// Unbind a Telegram thread so messages return to Baldric Intake
     Unbind {
         thread_id: i64,
+    },
+    /// Reset the cached conversation context for a thread (or General brain if omitted)
+    Reset {
+        thread_id: Option<i64>,
     },
 }
 
@@ -812,6 +832,7 @@ fn main() -> Result<()> {
             slug,
             model,
             new_conversation,
+            thread,
         } => {
             init_state(&cfg, &db)?;
             let mut payload = json!({"task_slug": slug});
@@ -820,6 +841,13 @@ fn main() -> Result<()> {
             }
             if new_conversation {
                 payload["force_new_conversation"] = Value::Bool(true);
+            }
+            let resolved_thread = thread.or_else(|| {
+                let p = resolve_task_path(&cfg.paths(), &slug);
+                parse_task_file(&p).ok().and_then(|d| d.thread_id())
+            });
+            if let Some(tid) = resolved_thread {
+                payload["thread_id"] = json!(tid);
             }
             let eid = db.enqueue_event(
                 "cli",
@@ -834,6 +862,7 @@ fn main() -> Result<()> {
                 "event_id": eid,
                 "task_slug": slug,
                 "model": model.unwrap_or_else(|| "from-task".into()),
+                "thread_id": resolved_thread,
             }))?;
         }
 
@@ -843,8 +872,26 @@ fn main() -> Result<()> {
             new,
             model,
             thread,
+            files,
         } => {
             init_state(&cfg, &db)?;
+            let mut resolved_files: Vec<String> = Vec::new();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            for raw in &files {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut p = expand_tilde(trimmed);
+                if p.is_relative() {
+                    p = cwd.join(p);
+                }
+                if !p.is_file() {
+                    bail!("--file not found or not a regular file: {}", p.display());
+                }
+                let canonical = fs::canonicalize(&p).unwrap_or(p);
+                resolved_files.push(canonical.to_string_lossy().to_string());
+            }
             let resolved = db.resolve_repo_target(&repo)?;
             let (canonical_repo, project_id, last_conv_id) = resolved
                 .unwrap_or_else(|| (repo.clone(), String::new(), String::new()));
@@ -857,6 +904,9 @@ fn main() -> Result<()> {
             });
             if let Some(tid) = thread {
                 payload["thread_id"] = json!(tid);
+            }
+            if !resolved_files.is_empty() {
+                payload["files"] = json!(resolved_files);
             }
             let eid = db.enqueue_event(
                 "cli",
@@ -875,6 +925,7 @@ fn main() -> Result<()> {
                 "force_new": new,
                 "model": model_str,
                 "thread_id": thread,
+                "files": resolved_files,
             }))?;
         }
 
@@ -1043,6 +1094,24 @@ fn main() -> Result<()> {
                     let removed = db.delete_telegram_thread(thread_id)?;
                     print_json(&json!({"thread_id": thread_id, "unbound": removed}))?;
                 }
+                ThreadCmd::Reset { thread_id } => {
+                    match thread_id {
+                        Some(tid) => {
+                            let cleared = db.clear_telegram_thread_conversation(tid)?;
+                            print_json(&json!({
+                                "scope": format!("thread:{tid}"),
+                                "session_cleared": cleared,
+                            }))?;
+                        }
+                        None => {
+                            let cleared = db.delete_kv("overseer_session")?;
+                            print_json(&json!({
+                                "scope": "overseer_session",
+                                "session_cleared": cleared,
+                            }))?;
+                        }
+                    }
+                }
             }
         }
 
@@ -1053,6 +1122,8 @@ fn main() -> Result<()> {
             question,
             artifact,
             run_id,
+            thread,
+            detach,
         } => {
             init_state(&cfg, &db)?;
             let text = if summary == "-" {
@@ -1060,11 +1131,21 @@ fn main() -> Result<()> {
             } else {
                 summary
             };
+            let resolved_thread = thread.or_else(|| {
+                let p = resolve_task_path(&cfg.paths(), &slug);
+                parse_task_file(&p).ok().and_then(|d| d.thread_id())
+            });
             let mut payload = json!({
                 "task_slug": slug,
                 "worker_status": status,
                 "text": text,
             });
+            if let Some(tid) = resolved_thread {
+                payload["thread_id"] = json!(tid);
+                if detach {
+                    let _ = db.clear_telegram_thread_active_task(tid);
+                }
+            }
             if let Some(q) = &question {
                 payload["question"] = Value::String(q.clone());
             }
@@ -1075,6 +1156,7 @@ fn main() -> Result<()> {
                 payload["worker_run_id"] = Value::String(rid.clone());
             }
             let ext_id = run_id.as_deref().map(|rid| format!("worker_report:{rid}:{status}"));
+            let prio = if status == "escalate" { 9 } else { 8 };
             let eid = db.enqueue_event(
                 "worker",
                 "worker_report",
@@ -1082,13 +1164,15 @@ fn main() -> Result<()> {
                 ext_id.as_deref(),
                 Some(&slug),
                 None,
-                8,
+                prio,
             )?;
             print_json(&json!({
                 "event_id": eid,
                 "deduplicated": eid.is_none(),
                 "task_slug": slug,
                 "status": status,
+                "thread_id": resolved_thread,
+                "detached": detach,
             }))?;
         }
 
@@ -1110,6 +1194,7 @@ fn main() -> Result<()> {
                     slug,
                     complexity,
                     model,
+                    thread,
                     waiting_on,
                     next_check,
                     check,
@@ -1124,6 +1209,7 @@ fn main() -> Result<()> {
                             slug: slug.as_deref(),
                             complexity: &complexity,
                             model_tier: &mt,
+                            thread_id: thread,
                             waiting_on: &waiting_on,
                             next_check: &next_check,
                             verification_steps: check,
@@ -1135,6 +1221,7 @@ fn main() -> Result<()> {
                         "status": doc.status(),
                         "complexity": doc.complexity(),
                         "model_tier": mt,
+                        "thread_id": doc.thread_id(),
                     }))?;
                 }
                 TaskCmd::Update {

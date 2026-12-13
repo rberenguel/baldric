@@ -230,6 +230,7 @@ CREATE TABLE IF NOT EXISTS telegram_threads (
     kind TEXT NOT NULL DEFAULT 'general',
     repo_name TEXT NOT NULL DEFAULT '',
     topic_slug TEXT NOT NULL DEFAULT '',
+    active_task_slug TEXT NOT NULL DEFAULT '',
     project_id TEXT NOT NULL DEFAULT '',
     conversation_id TEXT NOT NULL DEFAULT '',
     model_override TEXT NOT NULL DEFAULT '',
@@ -395,6 +396,7 @@ pub struct TelegramThread {
     pub kind: String,
     pub repo_name: String,
     pub topic_slug: String,
+    pub active_task_slug: String,
     pub project_id: String,
     pub conversation_id: String,
     pub model_override: String,
@@ -479,22 +481,24 @@ impl BaldricDB {
     fn init_schema(&self) -> Result<()> {
         let conn = self.connect()?;
         conn.execute_batch(SCHEMA_SQL)?;
-        // Safe idempotent migration for telegram_threads.topic_slug on existing DBs
-        let has_topic_slug: bool = {
+        // Safe idempotent migrations for telegram_threads columns on existing DBs
+        let existing_cols: HashSet<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(telegram_threads)")?;
-            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            let mut found = false;
-            for c in cols.flatten() {
-                if c == "topic_slug" {
-                    found = true;
-                    break;
-                }
-            }
-            found
+            let cols: HashSet<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .flatten()
+                .collect();
+            cols
         };
-        if !has_topic_slug {
+        if !existing_cols.contains("topic_slug") {
             conn.execute(
                 "ALTER TABLE telegram_threads ADD COLUMN topic_slug TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("active_task_slug") {
+            conn.execute(
+                "ALTER TABLE telegram_threads ADD COLUMN active_task_slug TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
@@ -526,6 +530,12 @@ impl BaldricDB {
             params![key, value, now],
         )?;
         Ok(())
+    }
+
+    pub fn delete_kv(&self, key: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let n = conn.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+        Ok(n > 0)
     }
 
     // --- Events ---
@@ -728,6 +738,68 @@ impl BaldricDB {
         tx.execute(&upd_sql, rusqlite::params_from_iter(upd_vals))?;
         tx.commit()?;
         Ok(events)
+    }
+
+    /// Claim pending Intake events scoped to a single Telegram `thread_id` (or `None` for General).
+    /// Prevents cross-thread contamination so each Telegram thread (and the master General brain)
+    /// reuses its own warm, cached Antigravity conversation.
+    pub fn claim_pending_intake_batch(
+        &self,
+        run_id: &str,
+        exclude_kinds: &[&str],
+        limit: usize,
+    ) -> Result<(Option<i64>, Vec<Event>)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut clauses = vec!["status = 'pending'".to_string()];
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        if !exclude_kinds.is_empty() {
+            clauses.push(format!("kind NOT IN ({})", placeholders(exclude_kinds.len())));
+            for k in exclude_kinds {
+                vals.push((*k).to_string().into());
+            }
+        }
+        let scan_limit = limit.max(60) as i64;
+        vals.push(scan_limit.into());
+        let sql = format!(
+            "SELECT id, source, external_id, kind, payload_json, task_slug, conversation_id, priority, status, run_id, created_at, updated_at
+             FROM events WHERE {} ORDER BY priority DESC, id ASC LIMIT ?",
+            clauses.join(" AND ")
+        );
+        let candidates: Vec<Event> = {
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals), row_to_event)?;
+            let mut acc = Vec::new();
+            for r in rows {
+                acc.push(r?);
+            }
+            acc
+        };
+        if candidates.is_empty() {
+            tx.commit()?;
+            return Ok((None, Vec::new()));
+        }
+        let target_tid = candidates[0]
+            .payload
+            .get("thread_id")
+            .and_then(|v| v.as_i64());
+        let events: Vec<Event> = candidates
+            .into_iter()
+            .filter(|ev| ev.payload.get("thread_id").and_then(|v| v.as_i64()) == target_tid)
+            .take(limit)
+            .collect();
+        let now = utc_now_iso();
+        let ids_ph = placeholders(events.len());
+        let upd_sql = format!(
+            "UPDATE events SET status = 'in_progress', run_id = ?, updated_at = ? WHERE id IN ({ids_ph})"
+        );
+        let mut upd_vals: Vec<rusqlite::types::Value> = vec![run_id.to_string().into(), now.into()];
+        for ev in &events {
+            upd_vals.push(ev.id.into());
+        }
+        tx.execute(&upd_sql, rusqlite::params_from_iter(upd_vals))?;
+        tx.commit()?;
+        Ok((target_tid, events))
     }
 
     pub fn requeue_run_events(&self, run_id: &str) -> Result<usize> {
@@ -2277,7 +2349,7 @@ impl BaldricDB {
         let conn = self.connect()?;
         let row = conn
             .query_row(
-                "SELECT thread_id, title, kind, repo_name, topic_slug, project_id, conversation_id, model_override, created_at, updated_at
+                "SELECT thread_id, title, kind, repo_name, topic_slug, active_task_slug, project_id, conversation_id, model_override, created_at, updated_at
                  FROM telegram_threads WHERE thread_id = ?1",
                 params![thread_id],
                 row_to_telegram_thread,
@@ -2290,7 +2362,7 @@ impl BaldricDB {
         let conn = self.connect()?;
         let row = conn
             .query_row(
-                "SELECT thread_id, title, kind, repo_name, topic_slug, project_id, conversation_id, model_override, created_at, updated_at
+                "SELECT thread_id, title, kind, repo_name, topic_slug, active_task_slug, project_id, conversation_id, model_override, created_at, updated_at
                  FROM telegram_threads WHERE LOWER(repo_name) = LOWER(?1) ORDER BY updated_at DESC LIMIT 1",
                 params![repo_name.trim()],
                 row_to_telegram_thread,
@@ -2302,7 +2374,7 @@ impl BaldricDB {
     pub fn list_telegram_threads(&self) -> Result<Vec<TelegramThread>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT thread_id, title, kind, repo_name, topic_slug, project_id, conversation_id, model_override, created_at, updated_at
+            "SELECT thread_id, title, kind, repo_name, topic_slug, active_task_slug, project_id, conversation_id, model_override, created_at, updated_at
              FROM telegram_threads ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_telegram_thread)?;
@@ -2320,6 +2392,69 @@ impl BaldricDB {
             params![thread_id],
         )?;
         Ok(n > 0)
+    }
+
+    pub fn clear_telegram_thread_conversation(&self, thread_id: i64) -> Result<bool> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        let n = conn.execute(
+            "UPDATE telegram_threads SET conversation_id = '', updated_at = ?1 WHERE thread_id = ?2",
+            params![now, thread_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_telegram_thread_active_task(&self, thread_id: i64, task_slug: &str) -> Result<()> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO telegram_threads(thread_id, title, kind, repo_name, topic_slug, active_task_slug, project_id, conversation_id, model_override, created_at, updated_at)
+             VALUES (?1, '', 'general', '', '', ?2, '', '', '', ?3, ?4)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                 active_task_slug = excluded.active_task_slug,
+                 updated_at = excluded.updated_at",
+            params![thread_id, task_slug, now, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_telegram_thread_active_task(&self, thread_id: i64) -> Result<bool> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        let n = conn.execute(
+            "UPDATE telegram_threads SET active_task_slug = '', updated_at = ?1 WHERE thread_id = ?2 AND active_task_slug != ''",
+            params![now, thread_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn has_worker_report_for_run(
+        &self,
+        run_id: &str,
+        task_slug: Option<&str>,
+        since_iso: &str,
+    ) -> Result<bool> {
+        let conn = self.connect()?;
+        let by_run: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM events
+             WHERE kind = 'worker_report'
+               AND (external_id LIKE ?1 OR payload_json LIKE ?2)",
+            params![format!("worker_report:{run_id}%"), format!("%\"{run_id}\"%")],
+            |r| r.get(0),
+        )?;
+        if by_run > 0 {
+            return Ok(true);
+        }
+        if let Some(slug) = task_slug.filter(|s| !s.is_empty()) {
+            let by_slug: i64 = conn.query_row(
+                "SELECT COUNT(1) FROM events
+                 WHERE kind = 'worker_report' AND task_slug = ?1 AND created_at >= ?2",
+                params![slug, since_iso],
+                |r| r.get(0),
+            )?;
+            return Ok(by_slug > 0);
+        }
+        Ok(false)
     }
 
     pub fn list_projects_updated_since(
@@ -2602,11 +2737,12 @@ fn row_to_telegram_thread(r: &Row<'_>) -> rusqlite::Result<TelegramThread> {
         kind: r.get(2)?,
         repo_name: r.get(3)?,
         topic_slug: r.get(4)?,
-        project_id: r.get(5)?,
-        conversation_id: r.get(6)?,
-        model_override: r.get(7)?,
-        created_at: r.get(8)?,
-        updated_at: r.get(9)?,
+        active_task_slug: r.get(5)?,
+        project_id: r.get(6)?,
+        conversation_id: r.get(7)?,
+        model_override: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
     })
 }
 

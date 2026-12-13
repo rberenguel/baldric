@@ -6,9 +6,10 @@ use regex::{Captures, Regex};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const TELEGRAM_CALLBACK_DATA_MAX_BYTES: usize = 64;
@@ -266,6 +267,12 @@ pub trait TelegramTransport {
         reply_markup: Option<&Value>,
         thread_id: Option<i64>,
     ) -> Result<Option<String>>;
+    fn download_file(
+        &self,
+        file_id: &str,
+        dest_dir: &Path,
+        suggested_name: Option<&str>,
+    ) -> Result<PathBuf>;
 }
 
 pub struct TelegramClient {
@@ -602,6 +609,93 @@ impl TelegramTransport for TelegramClient {
             .pointer("/result/message_id")
             .and_then(|v| v.as_i64())
             .map(|id| id.to_string()))
+    }
+
+    fn download_file(
+        &self,
+        file_id: &str,
+        dest_dir: &Path,
+        suggested_name: Option<&str>,
+    ) -> Result<PathBuf> {
+        if !self.enabled() {
+            bail!("Telegram client not configured");
+        }
+        let info = self.post_json("getFile", &json!({ "file_id": file_id }), 15)?;
+        let remote_path = info
+            .pointer("/result/file_path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Telegram getFile response missing file_path"))?;
+
+        let raw_name = suggested_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+            .or_else(|| Path::new(remote_path).file_name().and_then(|n| n.to_str()))
+            .unwrap_or("attachment");
+
+        let mut clean_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        clean_name = clean_name.trim_start_matches('.').to_string();
+        if clean_name.is_empty() {
+            clean_name = "attachment".to_string();
+        }
+        if Path::new(&clean_name).extension().is_none() {
+            if let Some(ext) = Path::new(remote_path).extension().and_then(|e| e.to_str()) {
+                let clean_ext: String = ext
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if !clean_ext.is_empty() {
+                    clean_name.push('.');
+                    clean_name.push_str(&clean_ext);
+                }
+            }
+        }
+
+        let url = format!(
+            "https://api.telegram.org/file/bot{}/{}",
+            self.bot_token,
+            remote_path.trim_start_matches('/')
+        );
+        let resp = match ureq::get(&url).timeout(Duration::from_secs(60)).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) => {
+                bail!("Telegram file download failed with HTTP {code}");
+            }
+            Err(_) => {
+                bail!("Telegram file download transport error");
+            }
+        };
+
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take((TELEGRAM_DOCUMENT_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .context("failed to read Telegram file download stream")?;
+        if buf.len() > TELEGRAM_DOCUMENT_MAX_BYTES {
+            bail!("Telegram attachment exceeds 50 MB download limit");
+        }
+
+        fs::create_dir_all(dest_dir)
+            .with_context(|| format!("failed to create inbox dir {}", dest_dir.display()))?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let dest_path = dest_dir.join(format!("tg-{ts}-{short_id}-{clean_name}"));
+        fs::write(&dest_path, &buf)
+            .with_context(|| format!("failed to write downloaded attachment {}", dest_path.display()))?;
+        Ok(dest_path)
     }
 }
 
