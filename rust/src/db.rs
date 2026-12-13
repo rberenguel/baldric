@@ -237,6 +237,27 @@ CREATE TABLE IF NOT EXISTS telegram_threads (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS run_token_usage (
+    run_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    model TEXT NOT NULL,
+    task_slug TEXT NOT NULL DEFAULT '',
+    thread_id INTEGER,
+    day TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    start_step INTEGER NOT NULL DEFAULT -1,
+    end_step INTEGER NOT NULL DEFAULT -1,
+    llm_steps INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_token_usage_day_role
+    ON run_token_usage(day DESC, role, model);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,6 +423,25 @@ pub struct TelegramThread {
     pub model_override: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunTokenUsage {
+    pub run_id: String,
+    pub conversation_id: String,
+    pub role: String,
+    pub model: String,
+    pub task_slug: String,
+    pub thread_id: Option<i64>,
+    pub day: String,
+    pub started_at: String,
+    pub start_step: i64,
+    pub end_step: i64,
+    pub llm_steps: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub recorded_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1206,6 +1246,155 @@ impl BaldricDB {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_run(&self, run_id: &str) -> Result<Option<Run>> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT id, role, model, task_slug, conversation_id, status, started_at, finished_at, summary
+                 FROM runs WHERE id = ?1",
+                params![run_id],
+                row_to_run,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_runs_for_conversation(&self, conversation_id: &str) -> Result<Vec<Run>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, role, model, task_slug, conversation_id, status, started_at, finished_at, summary
+             FROM runs WHERE conversation_id = ?1 ORDER BY started_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], row_to_run)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_unrecorded_finished_runs(&self, limit: usize) -> Result<Vec<Run>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.role, r.model, r.task_slug, r.conversation_id, r.status, r.started_at, r.finished_at, r.summary
+             FROM runs r
+             LEFT JOIN run_token_usage u ON u.run_id = r.id
+             WHERE r.status != 'running'
+               AND r.conversation_id IS NOT NULL
+               AND r.conversation_id != ''
+               AND (u.run_id IS NULL OR u.llm_steps = 0)
+             ORDER BY r.started_at ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_run)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_finished_runs(&self, limit: usize) -> Result<Vec<Run>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, role, model, task_slug, conversation_id, status, started_at, finished_at, summary
+             FROM runs WHERE status != 'running' ORDER BY started_at ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_run)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_run_token_usage(&self, run_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let n = conn.execute(
+            "DELETE FROM run_token_usage WHERE run_id = ?1",
+            params![run_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn upsert_run_token_usage(&self, u: &RunTokenUsage) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO run_token_usage(
+                run_id, conversation_id, role, model, task_slug, thread_id, day, started_at,
+                start_step, end_step, llm_steps, input_tokens, cache_read_tokens, output_tokens, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(run_id) DO UPDATE SET
+                conversation_id = excluded.conversation_id,
+                role = excluded.role,
+                model = excluded.model,
+                task_slug = excluded.task_slug,
+                thread_id = COALESCE(excluded.thread_id, run_token_usage.thread_id),
+                day = excluded.day,
+                start_step = excluded.start_step,
+                end_step = excluded.end_step,
+                llm_steps = excluded.llm_steps,
+                input_tokens = excluded.input_tokens,
+                cache_read_tokens = excluded.cache_read_tokens,
+                output_tokens = excluded.output_tokens,
+                recorded_at = excluded.recorded_at",
+            params![
+                u.run_id,
+                u.conversation_id,
+                u.role,
+                u.model,
+                u.task_slug,
+                u.thread_id,
+                u.day,
+                u.started_at,
+                u.start_step,
+                u.end_step,
+                u.llm_steps,
+                u.input_tokens,
+                u.cache_read_tokens,
+                u.output_tokens,
+                u.recorded_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_run_token_usage(
+        &self,
+        since_day: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunTokenUsage>> {
+        let conn = self.connect()?;
+        let mut out = Vec::new();
+        if let Some(day) = since_day {
+            let mut stmt = conn.prepare(
+                "SELECT run_id, conversation_id, role, model, task_slug, thread_id, day, started_at,
+                        start_step, end_step, llm_steps, input_tokens, cache_read_tokens, output_tokens, recorded_at
+                 FROM run_token_usage
+                 WHERE day >= ?1
+                 ORDER BY started_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![day, limit as i64], row_to_run_token_usage)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT run_id, conversation_id, role, model, task_slug, thread_id, day, started_at,
+                        start_step, end_step, llm_steps, input_tokens, cache_read_tokens, output_tokens, recorded_at
+                 FROM run_token_usage
+                 ORDER BY started_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], row_to_run_token_usage)?;
+            for r in rows {
+                out.push(r?);
+            }
         }
         Ok(out)
     }
@@ -2743,6 +2932,26 @@ fn row_to_telegram_thread(r: &Row<'_>) -> rusqlite::Result<TelegramThread> {
         model_override: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
+    })
+}
+
+fn row_to_run_token_usage(r: &Row<'_>) -> rusqlite::Result<RunTokenUsage> {
+    Ok(RunTokenUsage {
+        run_id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        role: r.get(2)?,
+        model: r.get(3)?,
+        task_slug: r.get(4)?,
+        thread_id: r.get(5)?,
+        day: r.get(6)?,
+        started_at: r.get(7)?,
+        start_step: r.get(8)?,
+        end_step: r.get(9)?,
+        llm_steps: r.get(10)?,
+        input_tokens: r.get(11)?,
+        cache_read_tokens: r.get(12)?,
+        output_tokens: r.get(13)?,
+        recorded_at: r.get(14)?,
     })
 }
 

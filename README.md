@@ -65,6 +65,7 @@ All 8 agent skills live in [.agents/skills/](.agents/skills/) (`baldric-intake`,
   - `/ledger` — prioritized open/waiting action items
   - `/done <L-001>` / `/dismiss <L-001>` / `/snooze <L-001> <2h|1d>` / `/p0..p3 <L-001>` — update ledger items (0 tokens)
   - `/projects` / `/tasks` / `/status` — tracked repos, active tasks, & daemon/memory health (0 tokens)
+  - `/usage [today|7d|30d|all|html]` — exact token usage & cache-hit stats (live local dashboard at `http://127.0.0.1:9000`, 0 tokens)
   - `/ingest` / `/dream` — trigger an ingestion or memory consolidation pass
 - **Threads, Switchboard & Cross-Repo Delegation:**
   - `/threads` — list bound Telegram threads & patched workers (0 tokens)

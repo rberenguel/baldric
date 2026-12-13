@@ -1251,7 +1251,7 @@ fn worker_patch_through_escalation_and_stall_watchdog() {
     // Use `worker_stall_sec = 1` + delete transcript? No, we want pending_tool = "run_command" too!
     // Sleep 1s so transcript mtime_age_sec >= 1!
     daemon.cfg.worker_stall_sec = 1;
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     daemon.tick(Some(0)).unwrap();
     // Overseer spawned (new_calls[1]) with watchdog stall alert naming run_command + thread_id=512!
     assert_eq!(daemon.dispatcher.new_calls.len(), 2);
@@ -1346,4 +1346,133 @@ fn worker_patch_through_escalation_and_stall_watchdog() {
     assert!(esc_prompt.contains("worker_status=escalate"));
     assert!(esc_prompt.contains("thread_id=512"));
     assert!(esc_prompt.contains("Gmail watermark"));
+}
+
+#[test]
+fn token_usage_multi_turn_harvest_tier0_command_and_html_report() {
+    let dir = tempdir().unwrap();
+    let brain_dir = dir.path().join("brain");
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.debounce_sec = 0.0;
+    cfg.brain_dir = brain_dir.to_string_lossy().to_string();
+
+    let mut daemon =
+        BaldricDaemon::new(cfg, RecordingTelegram::new(), FakeDispatcher::default(), false).unwrap();
+
+    // Turn 1 on Overseer (thread #600)
+    *daemon.telegram.incoming.borrow_mut() = vec![json!({
+        "update_id": 600,
+        "message": {"chat": {"id": 42}, "message_thread_id": 600, "text": "Hello overseer"}
+    })];
+    daemon.tick(Some(0)).unwrap();
+    let cid = daemon.dispatcher.new_calls[0]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let log_dir = brain_dir.join(&cid).join(".system_generated").join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let transcript = log_dir.join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n{}\n",
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "flash", "input_tokens": 10000, "cache_read_tokens": 0, "output_tokens": 200}),
+            json!({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "flash", "input_tokens": 500, "cache_read_tokens": 10200, "output_tokens": 100}),
+        ),
+    )
+    .unwrap();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(cid.clone(), "RUN_STATE_IDLE".into());
+    daemon.tick(Some(0)).unwrap(); // reconciles Turn 1 -> records 10500 in, 10200 cached, 300 out
+
+    // Turn 2 on SAME Overseer conversation (thread #600)
+    daemon.telegram.incoming.borrow_mut().push(json!({
+        "update_id": 601,
+        "message": {"chat": {"id": 42}, "message_thread_id": 600, "text": "Second question"}
+    }));
+    daemon.tick(Some(0)).unwrap();
+    let mut existing = fs::read_to_string(&transcript).unwrap();
+    existing.push_str(&format!(
+        "{}\n",
+        json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "flash", "input_tokens": 400, "cache_read_tokens": 11000, "output_tokens": 150})
+    ));
+    fs::write(&transcript, existing).unwrap();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(cid, "RUN_STATE_IDLE".into());
+    daemon.tick(Some(0)).unwrap(); // reconciles Turn 2 -> records ONLY step 4!
+
+    // Verify exact totals across both turns (zero double counting!)
+    let sum = baldric::usage::summarize_usage(&daemon.db, Some(7), "Last 7 Days").unwrap();
+    assert_eq!(sum.totals.runs, 2);
+    assert_eq!(sum.totals.llm_steps, 3);
+    assert_eq!(sum.totals.input_tokens, 10900);
+    assert_eq!(sum.totals.cache_read_tokens, 21200);
+    assert_eq!(sum.totals.output_tokens, 450);
+    assert_eq!(sum.by_role[0].key, "overseer");
+    assert_eq!(sum.by_model[0].key, "flash");
+    assert_eq!(sum.by_thread[0].key, "#600");
+
+    // Verify auto-refreshed local HTML dashboard exists and is valid
+    let html_file = dir.path().join("reports").join("usage.html");
+    assert!(html_file.is_file());
+    let html = fs::read_to_string(&html_file).unwrap();
+    assert!(html.contains("Baldric Token Usage"));
+    assert!(html.contains("\"input_tokens\":10900"));
+
+    // Tier-0 Telegram `/usage` and `/usage html` spend 0 LLM calls
+    let calls_before = daemon.dispatcher.new_calls.len() + daemon.dispatcher.send_calls.len();
+    daemon.telegram.incoming.borrow_mut().push(json!({
+        "update_id": 602,
+        "message": {"chat": {"id": 42}, "message_thread_id": 600, "text": "/usage"}
+    }));
+    daemon.telegram.incoming.borrow_mut().push(json!({
+        "update_id": 603,
+        "message": {"chat": {"id": 42}, "message_thread_id": 600, "text": "/usage html"}
+    }));
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(
+        daemon.dispatcher.new_calls.len() + daemon.dispatcher.send_calls.len(),
+        calls_before
+    );
+    assert!(daemon
+        .telegram
+        .sent_messages
+        .borrow()
+        .iter()
+        .any(|(txt, _, tid)| *tid == Some(600) && txt.contains("Baldric Token Usage")));
+    assert!(daemon
+        .telegram
+        .sent_documents
+        .borrow()
+        .iter()
+        .any(|(path, _, tid)| *tid == Some(600) && path.ends_with("usage.html")));
+
+    // Verify loopback-only HTTP dashboard server (ephemeral port 0 in tests; :9000 by default in baldricd)
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (port, handle) = baldric::usage::spawn_dashboard_server(
+        daemon.cfg.clone(),
+        Some(0),
+        stop.clone(),
+    )
+    .expect("dashboard server should bind");
+    let resp_html = ureq::get(&format!("http://127.0.0.1:{port}/"))
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert!(resp_html.contains("Baldric Token Usage"));
+    assert!(resp_html.contains("\"input_tokens\":10900"));
+    let resp_api: Value = ureq::get(&format!("http://127.0.0.1:{port}/api/usage"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(resp_api["windows"]["d7"]["totals"]["input_tokens"], 10900);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    handle.join().unwrap();
 }

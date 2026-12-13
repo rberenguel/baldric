@@ -12,7 +12,7 @@ flowchart TD
     Sources["Passive Sources<br/>Gmail RO • GCal RO • iCloud IMAP RO<br/>Local ~/code repos • Antigravity transcripts • queue/"]
 
     subgraph Daemon["baldricd (Native Rust Sidecar — 0 LLM tokens)"]
-        T0["Tier-0 Command Router<br/>/brief /ledger /done /snooze /p0..p3 /projects<br/>/threads /thread /bind /unbind /reset /review"]
+        T0["Tier-0 Command Router<br/>/brief /ledger /done /snooze /p0..p3 /projects<br/>/threads /thread /bind /unbind /reset /review /usage"]
         Inbox["Event Inbox & Timers<br/>SQLite WAL • Dedup • Debounce • 5-field Cron"]
         Patch["Thread Patch-Through Table<br/>telegram_threads: repo | topic | active_task_slug"]
         Watchdog["0-Token Subworker Watchdog<br/>GetConversation + transcript.jsonl liveness"]
@@ -102,7 +102,10 @@ Between Tier-0 deterministic ingestion and cloud `flash` triage, Baldric support
 - **Action Ledger:** `ledger_items` + `ledger_history` audit trail rendered to `LEDGER.md`. Powers the tight morning **Daily Brief** (`daily-brief` cron) and the lightweight Sunday evening **Weekly Review** (`weekly-review` cron / `/review` — recapping fun projects & home wins, flagging projects idle >14d with leftovers, and surfacing memory checks).
 - **Two-pass Nightly Dreamer:** Runs strictly serialized when 0 other runs are active. Scans deltas since `last_dreamed_at` across `tasks/*.md`, `ledger_history`, `project_state`, topic-bound Telegram thread messages, and `reported.md`; merges durable patterns into `topics/*.md` (including `topics/home.md` and `topics/interests.md`) and archives closed tasks.
 
-### 7. Deterministic Diagrams & Reporting (`render.rs`)
+### 7. Exact Zero-Token Usage Accounting & Local HTML Dashboard (`usage.rs`)
+Every `PLANNER_RESPONSE` step in Antigravity's `transcript.jsonl` records exact `model`, `input_tokens` (uncached), `cache_read_tokens` (cache hits), and `output_tokens`. Whenever a run completes (`reconcile_runs` or `baldric run-finish`), Baldric harvests only that run's step window (`start_step..=end_step`) into `run_token_usage` in `baldric.db` (avoiding double counting on multi-turn persistent conversations) and refreshes a self-contained offline dashboard at `~/.baldric/reports/usage.html` (with interactive `Today` / `7d` / `30d` / `All` tabs, stacked daily SVG chart, and breakdowns by role, model, week, task/repo, and Telegram thread). `baldricd` also serves the live dashboard locally on **`http://127.0.0.1:9000`** (`dashboard_port: 9000`, loopback-only, `0` to disable; JSON API at `/api/usage`). Query at 0 LLM tokens via Telegram `/usage [today|7d|30d|all|html]` or CLI `baldric usage`.
+
+### 8. Deterministic Diagrams & Reporting (`render.rs`)
 For visual explanations on Telegram or vector figures in Pandoc XeLaTeX PDFs without generative image models, `baldric render` ([rust/src/render.rs](rust/src/render.rs)) wraps local `gnuplot`, `rsvg-convert` (SVG), and Graphviz `dot` with a unified `Inter` + `ForestGreen` publication style (outputting `.png` for Telegram or vector `.pdf`/`.svg` for Pandoc).
 
 ## State Layout (`~/.baldric/`, override via `BALDRIC_HOME`)
@@ -119,6 +122,7 @@ For visual explanations on Telegram or vector figures in Pandoc XeLaTeX PDFs wit
   topics/<name>.md   # current-state domain notes (<=150 lines, updated in place)
   tasks/<slug>.md    # YAML frontmatter (incl. thread_id, conversation_id) + goal + checklist + progress
   inbox/             # downloaded Telegram photo/document attachments
+  reports/           # auto-refreshed local HTML dashboards (usage.html)
   artifacts/         # generated reports, PDFs, and rendered plots/diagrams
   templates/         # Pandoc YAML metadata (Inter/XeLaTeX) & e-reader CSS
   queue/             # drop-in *.json / *.md triggers (moved to queue/processed/)

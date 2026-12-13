@@ -26,6 +26,10 @@ use baldric::memory::{
 use baldric::projects::{scan_antigravity_conversations, scan_code_projects};
 use baldric::render::{render_dot, render_gnuplot, render_svg, RenderOpts};
 use baldric::telegram::{TelegramClient, TelegramTransport};
+use baldric::usage::{
+    fmt_tok, record_run_usage, render_usage_html, repair_misattributed_runs, summarize_usage,
+    sync_unrecorded_usage, TokenBucket,
+};
 
 #[derive(Parser)]
 #[command(name = "baldric", about = "Baldric autonomous agent & chief-of-staff CLI (Rust)")]
@@ -48,6 +52,26 @@ enum Cmd {
         project_id: Option<String>,
         #[arg(long)]
         timezone: Option<String>,
+    },
+    /// Show exact token usage by role, model, day, week, task/repo, and thread (0 LLM tokens)
+    Usage {
+        /// Number of days to include (default: 7; ignored if --all is set)
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        /// Include all recorded history
+        #[arg(long)]
+        all: bool,
+        /// Dimension to display: all | role | model | day | week | task | thread
+        #[arg(long, default_value = "all")]
+        by: String,
+        /// Backfill all historical finished runs from Antigravity transcript.jsonl files
+        #[arg(long)]
+        backfill: bool,
+        /// Generate self-contained local HTML usage dashboard (default: ~/.baldric/reports/usage.html)
+        #[arg(long, num_args = 0..=1, default_missing_value = "__DEFAULT__")]
+        html: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Show baldric queue, runs, timers, and memory health
     Status {
@@ -670,6 +694,102 @@ fn main() -> Result<()> {
             }))?;
         }
 
+        Cmd::Usage {
+            days,
+            all,
+            by,
+            backfill,
+            html,
+            json: as_json,
+        } => {
+            init_state(&cfg, &db)?;
+            let repaired = if backfill {
+                repair_misattributed_runs(&cfg, &db)?
+            } else {
+                0
+            };
+            let synced = sync_unrecorded_usage(&cfg, &db, if backfill { 5000 } else { 200 })?;
+            let (win_days, label) = if all {
+                (None, "All Time".to_string())
+            } else if days <= 1 {
+                (Some(1), "Today".to_string())
+            } else {
+                (Some(days), format!("Last {days} Days"))
+            };
+            let summary = summarize_usage(&db, win_days, &label)?;
+            let html_written = if let Some(ref raw_path) = html {
+                let target = if raw_path == "__DEFAULT__" || raw_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(expand_tilde(raw_path))
+                };
+                Some(render_usage_html(&cfg, &db, target.as_deref())?)
+            } else {
+                None
+            };
+
+            if as_json {
+                print_json(&json!({
+                    "repaired_runs": repaired,
+                    "synced_runs": synced,
+                    "html_path": html_written.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "summary": summary,
+                }))?;
+            } else {
+                if repaired > 0 {
+                    println!("Repaired {repaired} misattributed run conversation_id(s) from transcripts.");
+                }
+                let t = &summary.totals;
+                println!("Baldric Token Usage — {} ({} runs, {} LLM steps)", summary.window_label, t.runs, t.llm_steps);
+                println!(
+                    "Total: {} uncached in | {} cached ({:.1}% hit) | {} out",
+                    fmt_tok(t.input_tokens),
+                    fmt_tok(t.cache_read_tokens),
+                    t.cache_hit_pct,
+                    fmt_tok(t.output_tokens),
+                );
+                let print_section = |title: &str, rows: &[TokenBucket]| {
+                    if rows.is_empty() {
+                        return;
+                    }
+                    println!("\n{title}:");
+                    for b in rows {
+                        println!(
+                            "  {:<28} {:>8} in | {:>8} cached ({:>4.0}%) | {:>7} out ({}x)",
+                            b.key,
+                            fmt_tok(b.input_tokens),
+                            fmt_tok(b.cache_read_tokens),
+                            b.cache_hit_pct,
+                            fmt_tok(b.output_tokens),
+                            b.runs,
+                        );
+                    }
+                };
+                let dim = by.to_lowercase();
+                if dim == "all" || dim == "role" {
+                    print_section("By Role", &summary.by_role);
+                }
+                if dim == "all" || dim == "model" {
+                    print_section("By Model", &summary.by_model);
+                }
+                if dim == "all" || dim == "day" {
+                    print_section("By Day", &summary.by_day);
+                }
+                if dim == "all" || dim == "week" {
+                    print_section("By Week", &summary.by_week);
+                }
+                if dim == "all" || dim == "task" || dim == "repo" {
+                    print_section("By Task / Repo", &summary.by_task);
+                }
+                if dim == "all" || dim == "thread" {
+                    print_section("By Telegram Thread", &summary.by_thread);
+                }
+                if let Some(hp) = html_written {
+                    println!("\nHTML dashboard written to: {}", hp.display());
+                }
+            }
+        }
+
         Cmd::Status { json: as_json } => {
             init_state(&cfg, &db)?;
             let (tok, tok_src) = cfg.telegram_token_with_source();
@@ -1182,7 +1302,16 @@ fn main() -> Result<()> {
             summary,
         } => {
             init_state(&cfg, &db)?;
+            if let Ok(env_cid) = std::env::var("ANTIGRAVITY_CONVERSATION_ID") {
+                let trimmed = env_cid.trim();
+                if !trimmed.is_empty() {
+                    let _ = db.attach_run_conversation(&run_id, trimmed);
+                }
+            }
             db.finish_run(&run_id, &status, &summary)?;
+            if let Ok(Some(run)) = db.get_run(&run_id) {
+                let _ = record_run_usage(&cfg, &db, &run);
+            }
             print_json(&json!({"run_id": run_id, "status": status}))?;
         }
 

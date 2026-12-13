@@ -87,6 +87,12 @@ fn uuid_re() -> &'static Regex {
 }
 
 pub fn extract_conversation_id(text: &str) -> String {
+    extract_conversation_id_excluding(text, "")
+}
+
+/// Extract the newly created conversation UUID from `agentapi` / `CreateConversation` output,
+/// ignoring any UUIDs that merely appeared inside the echoed prompt text (e.g. ledger provenance IDs).
+pub fn extract_conversation_id_excluding(text: &str, prompt: &str) -> String {
     if let Ok(parsed) = serde_json::from_str::<Value>(text) {
         for ptr in [
             "/conversationId",
@@ -104,8 +110,41 @@ pub fn extract_conversation_id(text: &str) -> String {
             }
         }
     }
+
+    let prompt_uuids: std::collections::HashSet<&str> = if prompt.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        uuid_re().find_iter(prompt).map(|m| m.as_str()).collect()
+    };
+
+    // First look for lines explicitly mentioning conversation/cascade ID
+    for line in text.lines().rev() {
+        let lower = line.to_lowercase();
+        if lower.contains("conversation") || lower.contains("cascade") || lower.contains("id:") {
+            if let Some(m) = uuid_re()
+                .find_iter(line)
+                .map(|m| m.as_str())
+                .filter(|u| !prompt_uuids.contains(u))
+                .last()
+            {
+                return m.to_string();
+            }
+        }
+    }
+
+    // Prefer the last UUID in output that did NOT originate from the prompt
+    if let Some(u) = uuid_re()
+        .find_iter(text)
+        .map(|m| m.as_str())
+        .filter(|u| !prompt_uuids.contains(u))
+        .last()
+    {
+        return u.to_string();
+    }
+
     uuid_re()
-        .find(text)
+        .find_iter(text)
+        .last()
         .map(|m| m.as_str().to_string())
         .unwrap_or_default()
 }
@@ -190,7 +229,7 @@ impl AntigravityDispatcher {
         {
             Ok(resp) => {
                 let raw = resp.into_string().unwrap_or_default();
-                let cid = extract_conversation_id(&raw);
+                let cid = extract_conversation_id_excluding(&raw, prompt);
                 Ok(DispatchResult::ok(cid, raw))
             }
             Err(e) => Err(e.to_string()),
@@ -223,8 +262,10 @@ impl AgentDispatcher for AntigravityDispatcher {
                     format!("{stdout}\n{stderr}")
                 };
                 if out.status.success() {
-                    let cid =
-                        extract_conversation_id(if stdout.is_empty() { &combined } else { &stdout });
+                    let cid = extract_conversation_id_excluding(
+                        if stdout.is_empty() { &combined } else { &stdout },
+                        prompt,
+                    );
                     return DispatchResult::ok(cid, combined.trim().to_string());
                 }
                 let trimmed = combined.trim().to_string();
@@ -404,7 +445,7 @@ impl AgentDispatcher for AntigravityDispatcher {
 
 #[cfg(test)]
 mod tests {
-    use super::build_send_message_as_user_args;
+    use super::{build_send_message_as_user_args, extract_conversation_id_excluding};
 
     #[test]
     fn send_message_as_user_omits_title_flag() {
@@ -413,5 +454,15 @@ mod tests {
         assert!(args.iter().any(|a| a == "--model=gemini-4-neon-medium"));
         assert!(!args.iter().any(|a| a.starts_with("--title")));
         assert_eq!(&args[args.len() - 3..], ["--", "conv-123", "hello"]);
+    }
+
+    #[test]
+    fn extract_conversation_id_ignores_prompt_uuids() {
+        let prompt = "Ledger item (src: antigravity:557c72d8-ab64-49f7-b426-ed2f58c2f09d)";
+        let output = "Prompt echoed: 557c72d8-ab64-49f7-b426-ed2f58c2f09d\nStarted conversation c08968b2-f80b-4951-b1a6-a696f0f738e0\n";
+        assert_eq!(
+            extract_conversation_id_excluding(output, prompt),
+            "c08968b2-f80b-4951-b1a6-a696f0f738e0"
+        );
     }
 }

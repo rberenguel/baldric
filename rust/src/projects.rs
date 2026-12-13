@@ -877,6 +877,95 @@ pub fn inspect_transcript_liveness(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptTokenUsage {
+    pub model: String,
+    pub end_step: i64,
+    pub llm_steps: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+}
+
+/// Sum exact `input_tokens`, `cache_read_tokens`, and `output_tokens` from `PLANNER_RESPONSE`
+/// lines in `transcript.jsonl` strictly after `after_step` (and optionally `<= up_to_step`).
+pub fn extract_token_usage(
+    brain_dir: &str,
+    conversation_id: &str,
+    after_step: i64,
+    up_to_step: Option<i64>,
+) -> TranscriptTokenUsage {
+    let transcript = expand_tilde(brain_dir)
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    if !transcript.is_file() {
+        return TranscriptTokenUsage {
+            end_step: after_step,
+            ..Default::default()
+        };
+    }
+    let Ok(raw) = fs::read_to_string(&transcript) else {
+        return TranscriptTokenUsage {
+            end_step: after_step,
+            ..Default::default()
+        };
+    };
+
+    let mut out = TranscriptTokenUsage {
+        end_step: after_step,
+        ..Default::default()
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let step = obj.get("step_index").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if step <= after_step {
+            continue;
+        }
+        if let Some(cap) = up_to_step {
+            if step > cap {
+                continue;
+            }
+        }
+        if step > out.end_step {
+            out.end_step = step;
+        }
+        let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if typ != "PLANNER_RESPONSE" {
+            continue;
+        }
+        let inp = obj.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        let cache = obj
+            .get("cache_read_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let out_t = obj
+            .get("output_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if inp == 0 && cache == 0 && out_t == 0 {
+            continue;
+        }
+        out.llm_steps += 1;
+        out.input_tokens += inp;
+        out.cache_read_tokens += cache;
+        out.output_tokens += out_t;
+        if let Some(m) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            out.model = m.to_string();
+        }
+    }
+
+    out
+}
+
 pub fn render_projects_state_topic(rows: &[ProjectState], max_lines: usize) -> String {
     let mut lines = vec![
         "# Tracked Projects State".to_string(),

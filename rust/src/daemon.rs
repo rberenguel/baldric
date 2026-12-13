@@ -25,8 +25,9 @@ use crate::memory::{
     UpdateTaskOpts,
 };
 use crate::projects::{
-    extract_latest_assistant_reply, format_projects_telegram, format_tracked_projects_telegram,
-    inspect_transcript_liveness, scan_antigravity_conversations, scan_code_projects,
+    extract_latest_assistant_reply, extract_token_usage, format_projects_telegram,
+    format_tracked_projects_telegram, inspect_transcript_liveness, scan_antigravity_conversations,
+    scan_code_projects,
 };
 use crate::prompts::{
     build_brief_prompt, build_dreamer_prompt, build_ingest_prompt, build_intake_followup_prompt,
@@ -34,6 +35,10 @@ use crate::prompts::{
     build_worker_prompt,
 };
 use crate::telegram::{approval_inline_keyboard, TelegramClient, TelegramTransport};
+use crate::usage::{
+    format_usage_one_liner, format_usage_telegram, record_run_usage, render_usage_html,
+    spawn_dashboard_server, summarize_usage, sync_unrecorded_usage,
+};
 
 const HANDOFF_DIR_NAME: &str = ".baldric-handoff";
 const HANDOFF_MAX_AGE_SECS: u64 = 24 * 3600;
@@ -651,11 +656,63 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             return Ok(0);
         }
 
+        if cmd_word == "/usage" {
+            let arg = text
+                .split_once(char::is_whitespace)
+                .map(|x| x.1.trim().to_lowercase())
+                .unwrap_or_default();
+            let _ = sync_unrecorded_usage(&self.cfg, &self.db, 200);
+            if arg == "html" || arg == "report" {
+                match render_usage_html(&self.cfg, &self.db, None) {
+                    Ok(html_path) => {
+                        let d7 = summarize_usage(&self.db, Some(7), "Last 7 Days")?;
+                        let cap = format!("Token usage dashboard (7d: {})", format_usage_one_liner(&d7));
+                        let mut meta = serde_json::Map::new();
+                        meta.insert(
+                            "file_path".into(),
+                            Value::String(html_path.to_string_lossy().to_string()),
+                        );
+                        if let Some(tid) = thread_id {
+                            meta.insert("thread_id".into(), json!(tid));
+                        }
+                        self.db.enqueue_outbox(
+                            &cap,
+                            "message",
+                            None,
+                            Some(&cmd_dedup),
+                            Some(&Value::Object(meta)),
+                        )?;
+                    }
+                    Err(e) => {
+                        self.enqueue_outbox_in_thread(
+                            &format!("Failed to generate usage HTML report: {e}"),
+                            "message",
+                            None,
+                            Some(&cmd_dedup),
+                            thread_id,
+                        )?;
+                    }
+                }
+            } else {
+                let (days, label) = match arg.as_str() {
+                    "today" | "1d" => (Some(1), "Today"),
+                    "30d" | "month" => (Some(30), "Last 30 Days"),
+                    "all" => (None, "All Time"),
+                    _ => (Some(7), "Last 7 Days"),
+                };
+                let summary = summarize_usage(&self.db, days, label)?;
+                let txt = format_usage_telegram(&summary);
+                self.enqueue_outbox_in_thread(&txt, "message", None, Some(&cmd_dedup), thread_id)?;
+            }
+            return Ok(0);
+        }
+
         if !has_args && cmd_word == "/help" {
             let help = "**baldric commands**\n\
 - `/brief` — latest cached daily brief (0 tokens)\n\
 - `/brief-now` — generate & send a fresh daily brief\n\
 - `/review` — generate a lightweight weekly project & memory review\n\
+- `/usage [today|7d|30d|all|html]` — exact token usage & cache-hit stats (0 tokens)\n\
 - `/ledger` — prioritized action ledger (0 tokens)\n\
 - `/done <L-001> [note]` — mark ledger item done (0 tokens)\n\
 - `/dismiss <L-001> [note]` — dismiss ledger item (0 tokens)\n\
@@ -1660,6 +1717,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             if run_state == "RUN_STATE_IDLE" {
                 self.db
                     .finish_run(&run.id, "done", "reconciled idle via ConversationService")?;
+                let _ = record_run_usage(&self.cfg, &self.db, run);
                 if run.role == "repo_worker" {
                     self.harvest_repo_worker_report(&run.id, cid, run.task_slug.as_deref())?;
                 } else if run.role == "worker"
@@ -1683,12 +1741,16 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let expired_ids = self.db.expire_stale_runs(self.cfg.run_timeout_sec)?;
         for exp_id in &expired_ids {
             if let Some(run) = active_before.iter().find(|r| &r.id == exp_id) {
+                let _ = record_run_usage(&self.cfg, &self.db, run);
                 if matches!(run.role.as_str(), "worker" | "repo_worker") {
                     self.emit_worker_timeout_alert(run)?;
                 }
             }
         }
         finished += expired_ids.len();
+        if finished > 0 {
+            let _ = render_usage_html(&self.cfg, &self.db, None);
+        }
         Ok(finished)
     }
 
@@ -2500,8 +2562,21 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             Some((cid, turns, created_at.to_string(), loaded))
         });
 
+        let batch_thread_id: Option<i64> = {
+            let tids: Vec<i64> = events
+                .iter()
+                .filter_map(|e| e.payload.get("thread_id").and_then(|v| v.as_i64()))
+                .collect();
+            if !tids.is_empty() && tids.iter().all(|t| *t == tids[0]) {
+                Some(tids[0])
+            } else {
+                None
+            }
+        };
+
         let plural = if events.len() == 1 { "" } else { "s" };
         if let Some((cid, prev_turns, created_at, mut loaded_topics)) = reusable {
+            let start_step = extract_token_usage(&self.cfg.brain_dir, &cid, -1, None).end_step;
             let newly_bound: Vec<String> = batch_topics
                 .iter()
                 .filter(|t| !loaded_topics.iter().any(|x| x == *t))
@@ -2522,6 +2597,10 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             );
             if res.ok {
                 self.db.attach_run_conversation(&run_id, &cid)?;
+                let _ = self.db.set_kv(
+                    &format!("run_usage_meta:{run_id}"),
+                    &json!({"start_step": start_step, "thread_id": batch_thread_id}).to_string(),
+                );
                 for t in newly_bound {
                     loaded_topics.push(t);
                 }
@@ -2565,6 +2644,10 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         }
         if !res.conversation_id.is_empty() {
             self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+            let _ = self.db.set_kv(
+                &format!("run_usage_meta:{run_id}"),
+                &json!({"start_step": -1, "thread_id": batch_thread_id}).to_string(),
+            );
             let session = json!({
                 "conversation_id": res.conversation_id,
                 "turns": 1,
@@ -2929,14 +3012,20 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
     }
 
     pub fn run_forever(&mut self, stop_flag: Arc<AtomicBool>) {
+        let dashboard_handle = spawn_dashboard_server(self.cfg.clone(), None, stop_flag.clone());
+        let dash_info = match &dashboard_handle {
+            Some((p, _)) => format!("http://127.0.0.1:{p}"),
+            None => "disabled".into(),
+        };
         eprintln!(
-            "[baldricd] started (home={}, telegram={}, rust)",
+            "[baldricd] started (home={}, telegram={}, dashboard={}, rust)",
             self.cfg.paths().home.display(),
             if self.telegram.enabled() {
                 "enabled"
             } else {
                 "local-only"
-            }
+            },
+            dash_info
         );
         let poll_timeout = if self.telegram.enabled() { Some(2) } else { Some(0) };
         let sleep_dur = Duration::from_secs_f64(self.cfg.loop_interval_sec.max(0.1));
@@ -2945,6 +3034,9 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 eprintln!("[baldricd] tick error: {e}");
             }
             thread::sleep(sleep_dur);
+        }
+        if let Some((_, handle)) = dashboard_handle {
+            let _ = handle.join();
         }
         eprintln!("[baldricd] stopped cleanly.");
     }

@@ -9,6 +9,7 @@ use crate::config::BaldricConfig;
 use crate::db::{format_iso, parse_iso, utc_now, utc_now_iso, BaldricDB, Event, LedgerItem, TopicHit};
 use crate::ingest::IngestSummary;
 use crate::memory::{find_stalled_blocked_tasks, list_tasks, scan_dream_deltas, surface_relevant_topics};
+use crate::usage::{format_usage_one_liner, summarize_usage, sync_unrecorded_usage};
 
 fn read_capped(path: &Path, max_lines: usize) -> String {
     let Ok(text) = fs::read_to_string(path) else {
@@ -766,6 +767,10 @@ pub fn build_weekly_review_prompt(
     } else {
         stale_projects.join("\n")
     };
+    let _ = sync_unrecorded_usage(cfg, db, 100);
+    let usage_line = summarize_usage(db, Some(7), "Last 7 Days")
+        .map(|s| format_usage_one_liner(&s))
+        .unwrap_or_else(|_| "(unavailable)".into());
     let hist_json = serde_json::to_string_pretty(&week_hist_compact).unwrap_or_else(|_| "[]".into());
     let baldric_bin = baldric_bin_str(cfg);
     let dedup_key = if manual {
@@ -787,6 +792,8 @@ CLI helper: `{baldric_bin}`\n\n\
 {moved_str}\n\n\
 ## Projects Idle >14 Days With Open Leftovers\n\
 {stale_str}\n\n\
+## Weekly Token Usage (Last 7 Days)\n\
+{usage_line}\n\n\
 ## Ledger Activity (Last 7 Days)\n\
 ```json\n\
 {hist_json}\n\
@@ -798,6 +805,7 @@ CLI helper: `{baldric_bin}`\n\n\
    - **Moved this week:** brief recap of fun/side projects and home/life items that moved or closed.\n\
    - **Idle >14d with leftovers:** list any stale projects above and ask whether to keep active, pause, or park.\n\
    - **Memory check:** mention 1–2 notable durable facts recently captured (or ask if anything in `topics/home.md` / `topics/interests.md` needs correcting).\n\
+   - **Token pulse:** include a compact 1-line summary of the week's token spend & cache-hit rate above.\n\
 2. Deliver to Telegram:\n\
    `{baldric_bin} send {thread_flag}--kind digest --dedup-key \"{dedup_key}\" \"<weekly review text>\"`\n\
 3. ALWAYS finish cleanly:\n\
