@@ -5,6 +5,7 @@ pub mod config;
 pub mod cron;
 pub mod daemon;
 pub mod db;
+pub mod discord;
 pub mod imap_mail;
 pub mod ingest;
 pub mod ledger;

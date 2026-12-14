@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "baldric-bot-token";
+pub const DEFAULT_DISCORD_KEYCHAIN_SERVICE: &str = "baldric-discord-token";
 pub const DEFAULT_ICLOUD_IMAP_KEYCHAIN_SERVICE: &str = "baldric-icloud-imap";
 
 pub fn default_models() -> BTreeMap<String, String> {
@@ -168,6 +169,13 @@ pub struct BaldricConfig {
     pub timezone: String,
     pub telegram_allowed_chat_id: i64,
     pub telegram_poll_timeout_sec: u64,
+    pub discord_enabled: bool,
+    pub discord_allowed_guild_id: String,
+    pub discord_allowed_user_id: String,
+    pub discord_default_channel_id: String,
+    pub discord_keychain_service: String,
+    pub discord_token_file: String,
+    pub brief_targets: Vec<String>,
     pub debounce_sec: f64,
     pub loop_interval_sec: f64,
     pub run_timeout_sec: i64,
@@ -234,6 +242,18 @@ impl Default for BaldricConfig {
             timezone: detect_local_timezone(),
             telegram_allowed_chat_id: 0,
             telegram_poll_timeout_sec: 20,
+            discord_enabled: false,
+            discord_allowed_guild_id: String::new(),
+            discord_allowed_user_id: String::new(),
+            discord_default_channel_id: String::new(),
+            discord_keychain_service: DEFAULT_DISCORD_KEYCHAIN_SERVICE.into(),
+            discord_token_file: hd
+                .join(".config")
+                .join("baldric")
+                .join("discord_bot_token")
+                .to_string_lossy()
+                .to_string(),
+            brief_targets: vec!["telegram".into()],
             debounce_sec: 3.0,
             loop_interval_sec: 1.0,
             run_timeout_sec: 900,
@@ -389,6 +409,30 @@ impl BaldricConfig {
 
     pub fn telegram_bot_token(&self) -> String {
         self.telegram_token_with_source().0
+    }
+
+    pub fn discord_token_with_source(&self) -> (String, &'static str) {
+        for var in ["BALDRIC_DISCORD_BOT_TOKEN", "BALDRIC_DISCORD_TOKEN"] {
+            if let Ok(v) = env::var(var) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return (t.to_string(), "env");
+                }
+            }
+        }
+        let kc = Self::read_keychain_secret(&self.discord_keychain_service);
+        if !kc.is_empty() {
+            return (kc, "keychain");
+        }
+        let f = Self::read_secret_file(&self.discord_token_file);
+        if !f.is_empty() {
+            return (f, "file");
+        }
+        (String::new(), "none")
+    }
+
+    pub fn discord_bot_token(&self) -> String {
+        self.discord_token_with_source().0
     }
 
     pub fn icloud_imap_password_with_source(&self) -> (String, &'static str) {

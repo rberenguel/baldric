@@ -16,6 +16,9 @@ use uuid::Uuid;
 use crate::agentapi::{AgentDispatcher, AntigravityDispatcher};
 use crate::config::{expand_tilde, home_dir, BaldricConfig};
 use crate::db::{format_iso, parse_iso, utc_now, utc_now_iso, BaldricDB, Event, LedgerUpdate, ProjectStateUpdate};
+use crate::discord::{
+    approval_components, DiscordClient, DiscordEvent, DiscordTransport, NullDiscordTransport,
+};
 use crate::ingest::run_deterministic_ingest;
 use crate::ledger::{format_ledger_telegram, ledger_maintenance, parse_duration, render_ledger_markdown};
 use crate::locks::is_locked;
@@ -377,6 +380,7 @@ pub fn detect_complexity_hint(text: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, Serialize)]
 pub struct TickReport {
     pub telegram_ingested: usize,
+    pub discord_ingested: usize,
     pub queue_ingested: usize,
     pub timers_fired: usize,
     pub runs_reconciled: usize,
@@ -388,6 +392,7 @@ pub struct BaldricDaemon<T: TelegramTransport, D: AgentDispatcher> {
     pub cfg: BaldricConfig,
     pub db: BaldricDB,
     pub telegram: T,
+    pub discord: Box<dyn DiscordTransport>,
     pub dispatcher: D,
     pub verbose: bool,
     last_reminders_poll: Option<Instant>,
@@ -404,11 +409,20 @@ impl BaldricDaemon<TelegramClient, AntigravityDispatcher> {
             cfg.rate_limit_max_messages,
             cfg.rate_limit_window_sec,
         );
+        let discord = DiscordClient::new(
+            cfg.discord_enabled,
+            cfg.discord_bot_token(),
+            cfg.discord_allowed_guild_id.clone(),
+            cfg.discord_allowed_user_id.clone(),
+            cfg.rate_limit_max_messages,
+            cfg.rate_limit_window_sec,
+        );
         let dispatcher = AntigravityDispatcher::new(cfg.agentapi_bin.clone(), cfg.project_id.clone());
         Ok(Self {
             cfg,
             db,
             telegram,
+            discord: Box::new(discord),
             dispatcher,
             verbose,
             last_reminders_poll: None,
@@ -424,10 +438,16 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             cfg,
             db,
             telegram,
+            discord: Box::new(NullDiscordTransport),
             dispatcher,
             verbose,
             last_reminders_poll: None,
         })
+    }
+
+    pub fn with_discord(mut self, discord: impl DiscordTransport + 'static) -> Self {
+        self.discord = Box::new(discord);
+        self
     }
 
     fn log_info(&self, msg: &str) {
@@ -547,6 +567,121 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 
         if max_uid >= offset {
             self.db.set_kv("telegram_offset", &(max_uid + 1).to_string())?;
+        }
+        Ok(ingested)
+    }
+
+    // --- Step 1b: Discord Gateway Event Drain ---
+
+    pub fn poll_discord(&mut self) -> Result<usize> {
+        if !self.discord.enabled() {
+            return Ok(0);
+        }
+        let events = self.discord.drain_events();
+        let mut ingested = 0;
+        let inbox_dir = self.cfg.paths().inbox_dir();
+
+        for ev in events {
+            match ev {
+                DiscordEvent::Ready { session_id, resumed } => {
+                    self.log_info(&format!(
+                        "Discord Gateway {} (session={})",
+                        if resumed { "resumed" } else { "ready" },
+                        &session_id[..8.min(session_id.len())]
+                    ));
+                }
+                DiscordEvent::ThreadUpdate {
+                    thread_id,
+                    parent_id,
+                    name,
+                    ..
+                } => {
+                    let route = RouteId::discord(&thread_id);
+                    if !name.trim().is_empty() {
+                        let _ = self.db.update_chat_route_title(&route, name.trim());
+                    }
+                    // If this new/updated thread lives under a bound Space, eagerly materialize inheritance
+                    if let Some(pid) = parent_id.as_deref() {
+                        let parent = RouteId::discord(pid);
+                        let _ = self.db.resolve_effective_chat_route(
+                            &route,
+                            Some(&parent),
+                            Some(name.trim()),
+                        );
+                    }
+                }
+                DiscordEvent::InteractionButton {
+                    interaction_id,
+                    interaction_token,
+                    channel_id,
+                    custom_id,
+                    message_content,
+                    ..
+                } => {
+                    if let Some((action, raw_ref)) = custom_id.split_once(':') {
+                        if matches!(action, "approve" | "reject" | "approve_ob" | "reject_ob") {
+                            let (count, ack_text) = self.handle_inbound_action(InboundAction {
+                                surface: ChatSurface::Discord,
+                                external_id: format!("dc_int:{interaction_id}"),
+                                route: RouteId::discord(&channel_id),
+                                action: action.to_string(),
+                                target_ref: raw_ref.trim().to_string(),
+                            })?;
+                            let updated = if message_content.trim().is_empty() {
+                                format!("**{ack_text}**")
+                            } else {
+                                format!("{}\n\n— **{ack_text}**", message_content.trim())
+                            };
+                            self.discord.ack_interaction(
+                                &interaction_id,
+                                &interaction_token,
+                                &updated,
+                            );
+                            ingested += count;
+                        }
+                    }
+                }
+                DiscordEvent::MessageCreate {
+                    message_id,
+                    channel_id,
+                    parent_id,
+                    thread_name,
+                    content,
+                    attachments,
+                    timestamp,
+                    ..
+                } => {
+                    let mut downloaded = Vec::new();
+                    for att in &attachments {
+                        match self.discord.download_attachment(
+                            &att.url,
+                            &inbox_dir,
+                            Some(&att.filename),
+                        ) {
+                            Ok(path) => downloaded.push(path.to_string_lossy().to_string()),
+                            Err(e) => eprintln!("[baldricd] Discord attachment download error: {e}"),
+                        }
+                    }
+                    let text = content.trim();
+                    if text.is_empty() && downloaded.is_empty() {
+                        continue;
+                    }
+                    let inbound = InboundMessage {
+                        surface: ChatSurface::Discord,
+                        external_id: format!("dc:{message_id}"),
+                        cmd_dedup: format!("cmd:dc:{message_id}"),
+                        route: RouteId::discord(&channel_id),
+                        parent_route: parent_id.as_deref().map(RouteId::discord),
+                        thread_name,
+                        message_id: Some(message_id),
+                        text: text.to_string(),
+                        attachments: downloaded,
+                        forwarded_from: String::new(),
+                        timestamp: timestamp.map(Value::String),
+                    };
+                    ingested += self.handle_inbound_message(inbound)?;
+                }
+            }
         }
         Ok(ingested)
     }
@@ -3140,17 +3275,70 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             };
 
             if target_channel == ChatSurface::Discord {
-                // Phase 2 wires live DiscordTransport here; in Phase 1 log cleanly in local-only mode.
-                self.log_info(&format!("[OUTBOX:discord:{}] {report_text}", item.kind));
-                self.db.mark_outbox_sent(item.id, Some("local-discord"))?;
-                append_reported(
-                    &self.cfg.paths(),
-                    &report_text,
-                    &item.kind,
-                    item.task_slug.as_deref(),
-                    self.cfg.reported_max_entries,
-                )?;
-                sent_count += 1;
+                if !self.discord.enabled() {
+                    self.log_info(&format!("[OUTBOX:discord:{}] {report_text}", item.kind));
+                    self.db.mark_outbox_sent(item.id, Some("local-discord"))?;
+                    append_reported(
+                        &self.cfg.paths(),
+                        &report_text,
+                        &item.kind,
+                        item.task_slug.as_deref(),
+                        self.cfg.reported_max_entries,
+                    )?;
+                    sent_count += 1;
+                    continue;
+                }
+                if !self.discord.allow_send() {
+                    break;
+                }
+                let channel_id = route
+                    .as_ref()
+                    .and_then(|r| r.discord_channel_id())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.cfg.discord_default_channel_id.clone());
+                if channel_id.trim().is_empty() {
+                    self.db.mark_outbox_failed(
+                        item.id,
+                        "Discord outbox item missing channel_id and discord_default_channel_id is empty",
+                        5,
+                    )?;
+                    continue;
+                }
+                let components = if item.kind == "approval" {
+                    item.task_slug
+                        .as_deref()
+                        .map(|slug| approval_components(slug, Some(item.id)))
+                } else {
+                    None
+                };
+                let send_res = if let Some(fp) = file_path {
+                    self.discord.send_file(
+                        &channel_id,
+                        Path::new(fp),
+                        &item.text,
+                        components.as_ref(),
+                    )
+                } else {
+                    self.discord
+                        .send_message(&channel_id, &item.text, components.as_ref())
+                };
+                match send_res {
+                    Ok(msg_id) => {
+                        self.db.mark_outbox_sent(item.id, msg_id.as_deref())?;
+                        append_reported(
+                            &self.cfg.paths(),
+                            &report_text,
+                            &item.kind,
+                            item.task_slug.as_deref(),
+                            self.cfg.reported_max_entries,
+                        )?;
+                        sent_count += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("[baldricd] Discord outbox delivery failed for #{}: {e}", item.id);
+                        self.db.mark_outbox_failed(item.id, &e.to_string(), 5)?;
+                    }
+                }
                 continue;
             }
 
@@ -3220,6 +3408,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 
     pub fn tick(&mut self, telegram_timeout: Option<u64>) -> Result<TickReport> {
         let tg = self.poll_telegram(telegram_timeout)?;
+        let dc = self.poll_discord()?;
         let q = self.ingest_queue_dir()?;
         let tmr = self.tick_timers()?;
         let _ = self.tick_apple_reminders();
@@ -3228,6 +3417,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let out = self.drain_outbox()?;
         Ok(TickReport {
             telegram_ingested: tg,
+            discord_ingested: dc,
             queue_ingested: q,
             timers_fired: tmr,
             runs_reconciled: rec,
@@ -3242,13 +3432,21 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             Some((p, _)) => format!("http://127.0.0.1:{p}"),
             None => "disabled".into(),
         };
+        if self.discord.enabled() {
+            self.discord.start_gateway(stop_flag.clone());
+        }
         eprintln!(
-            "[baldricd] started (home={}, telegram={}, dashboard={}, rust)",
+            "[baldricd] started (home={}, telegram={}, discord={}, dashboard={}, rust)",
             self.cfg.paths().home.display(),
             if self.telegram.enabled() {
                 "enabled"
             } else {
                 "local-only"
+            },
+            if self.discord.enabled() {
+                "enabled"
+            } else {
+                "disabled"
             },
             dash_info
         );
@@ -3260,6 +3458,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             }
             thread::sleep(sleep_dur);
         }
+        self.discord.stop_gateway();
         if let Some((_, handle)) = dashboard_handle {
             let _ = handle.join();
         }
