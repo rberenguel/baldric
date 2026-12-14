@@ -15,6 +15,7 @@ use baldric::db::{
 };
 use baldric::discord::{DiscordClient, DiscordTransport};
 use baldric::imap_mail::{build_icloud_client, sync_icloud_mail, ImapMailClient};
+use baldric::hygiene::{cleanup_stale_conversations, ConvCleanupOpts};
 use baldric::ingest::{
     commit_pending_conv_watermarks, run_deterministic_ingest, sync_projects_state_topic,
 };
@@ -271,6 +272,21 @@ enum Cmd {
     },
     /// Record last_dreamed_at = now and resync FTS5
     DreamMark,
+    /// Archive or delete stale automated conversations (>1d) and old idle interactive threads
+    ConvCleanup {
+        /// Retention in days for automated conversations (ingest/brief/review/dreamer)
+        #[arg(long)]
+        automated_days: Option<i64>,
+        /// Archive threshold in days for idle interactive conversations (overseer/worker/repo)
+        #[arg(long)]
+        interactive_days: Option<i64>,
+        /// Permanently delete stale automated conversations instead of archiving them
+        #[arg(long)]
+        delete_automated: bool,
+        /// Preview candidates without mutating Antigravity conversations
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Seed default recurring schedules (periodic-ingest, daily-brief, weekly-review, nightly-dreamer)
     SchedulesInit,
     /// Detect Telegram chat_id from recent bot updates
@@ -2385,6 +2401,32 @@ fn main() -> Result<()> {
             db.set_kv("last_dreamed_at", &now)?;
             let n = sync_index_fts(&cfg.paths(), &db)?;
             print_json(&json!({"last_dreamed_at": now, "indexed_topics": n}))?;
+        }
+
+        Cmd::ConvCleanup {
+            automated_days,
+            interactive_days,
+            delete_automated,
+            dry_run,
+        } => {
+            init_state(&cfg, &db)?;
+            let mut opts = ConvCleanupOpts::from_config(&cfg);
+            if let Some(d) = automated_days {
+                opts.automated_retention_days = d.max(1);
+            }
+            if let Some(d) = interactive_days {
+                opts.interactive_archive_days = d.max(1);
+            }
+            if delete_automated {
+                opts.delete_automated = true;
+            }
+            opts.dry_run = dry_run;
+            let mut disp = AntigravityDispatcher::new(
+                cfg.agentapi_bin.clone(),
+                cfg.project_id.clone(),
+            );
+            let res = cleanup_stale_conversations(&cfg, &db, &mut disp, &opts)?;
+            print_json(&res)?;
         }
 
         Cmd::SchedulesInit => {

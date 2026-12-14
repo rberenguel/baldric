@@ -12,7 +12,9 @@ use tempfile::tempdir;
 use baldric::agentapi::{AgentDispatcher, DispatchResult};
 use baldric::config::load_config;
 use baldric::daemon::{ensure_git_info_exclude, prune_stale_handoffs, BaldricDaemon};
+use baldric::db::{format_iso, utc_now};
 use baldric::discord::{DiscordEvent, DiscordTransport};
+use baldric::hygiene::{cleanup_stale_conversations, ConvCleanupOpts};
 use baldric::ingest::{run_deterministic_ingest, IngestSource, SourceCollectResult};
 use baldric::local_llm::LocalLlamaTransport;
 use baldric::memory::{create_task, parse_task_file, scan_dream_deltas, write_topic, CreateTaskOpts};
@@ -131,6 +133,9 @@ struct FakeDispatcher {
     send_calls: Vec<Value>,
     run_states: HashMap<String, String>,
     update_times: HashMap<String, String>,
+    listed_convs: Vec<Value>,
+    archived_convs: Vec<String>,
+    deleted_convs: Vec<String>,
     seq: u64,
 }
 
@@ -213,7 +218,17 @@ impl AgentDispatcher for FakeDispatcher {
     }
 
     fn list_conversations(&self, _page_size: usize, _include_archived: bool) -> Vec<Value> {
-        Vec::new()
+        self.listed_convs.clone()
+    }
+
+    fn archive_conversation(&mut self, conversation_id: &str) -> Result<(), String> {
+        self.archived_convs.push(conversation_id.to_string());
+        Ok(())
+    }
+
+    fn delete_conversation(&mut self, conversation_id: &str) -> Result<(), String> {
+        self.deleted_convs.push(conversation_id.to_string());
+        Ok(())
     }
 }
 
@@ -1960,4 +1975,250 @@ fn idle_harvest_grace_waits_for_delayed_transcript_flush_and_reports_pending_too
         .as_str()
         .unwrap();
     assert!(last_prompt.contains("paused waiting on `run_command (BypassSandbox)`"));
+}
+
+#[test]
+fn daily_ingest_reuses_conversation_and_rotates_on_new_day() {
+    let dir = tempdir().unwrap();
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.gmail_enabled = true;
+    cfg.gcalendar_enabled = false;
+    cfg.local_prefilter_enabled = false;
+    cfg.apple_reminders_enabled = false;
+    cfg.icloud_imap_enabled = false;
+    cfg.project_roots = Vec::new();
+    cfg.debounce_sec = 0.0;
+
+    let mut daemon = BaldricDaemon::new(
+        cfg,
+        RecordingTelegram::new(),
+        FakeDispatcher::default(),
+        false,
+    )
+    .unwrap();
+
+    // Tick 1: first ingest of the day starts a fresh conversation.
+    daemon
+        .db
+        .enqueue_event(
+            "schedule",
+            "ingest_trigger",
+            &json!({"reason": "hourly tick 1", "manual": true}),
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+    let rep1 = daemon.tick(Some(0)).unwrap();
+    let run1 = rep1.dispatched_run.expect("expected first ingest run");
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.send_calls.len(), 0);
+    let conv1 = daemon.dispatcher.new_calls[0]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let title1 = daemon.dispatcher.new_calls[0]["title"].as_str().unwrap();
+    assert!(title1.starts_with("baldric ingest 20"));
+    assert!(daemon.dispatcher.new_calls[0]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("You are **baldric Ingest**"));
+
+    daemon.db.finish_run(&run1, "done", "ok").unwrap();
+
+    // Tick 2: same calendar day reuses conv1 via send_message_as_user with slim follow-up prompt.
+    daemon
+        .db
+        .enqueue_event(
+            "schedule",
+            "ingest_trigger",
+            &json!({"reason": "hourly tick 2", "manual": true}),
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+    let rep2 = daemon.tick(Some(0)).unwrap();
+    let run2 = rep2.dispatched_run.expect("expected second ingest run");
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.send_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.send_calls[0]["conversation_id"], conv1);
+    assert_eq!(daemon.dispatcher.send_calls[0]["as_user"], true);
+    let followup_prompt = daemon.dispatcher.send_calls[0]["content"].as_str().unwrap();
+    assert!(followup_prompt.contains("[Baldric Ingest turn | run"));
+    assert!(!followup_prompt.contains("## PREFERENCES.md"));
+
+    let sess_raw = daemon.db.get_kv("ingest_session").unwrap().unwrap();
+    let sess: Value = serde_json::from_str(&sess_raw).unwrap();
+    assert_eq!(sess["turns"], 2);
+    assert_eq!(sess["conversation_id"], conv1);
+
+    daemon.db.finish_run(&run2, "done", "ok").unwrap();
+
+    // Simulate calendar day rollover by setting stored ingest_session.day to an earlier day.
+    let mut prev_sess = sess;
+    prev_sess["day"] = json!("2025-01-01");
+    daemon
+        .db
+        .set_kv("ingest_session", &prev_sess.to_string())
+        .unwrap();
+
+    // Tick 3: new calendar day rotates to a brand-new conversation.
+    daemon
+        .db
+        .enqueue_event(
+            "schedule",
+            "ingest_trigger",
+            &json!({"reason": "next day tick", "manual": true}),
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+    let rep3 = daemon.tick(Some(0)).unwrap();
+    let _run3 = rep3.dispatched_run.expect("expected rotated ingest run");
+    assert_eq!(daemon.dispatcher.new_calls.len(), 2);
+    assert_ne!(daemon.dispatcher.new_calls[1]["conversation_id"], conv1);
+}
+
+#[test]
+fn dreamer_conversation_hygiene_archives_stale_and_protects_active() {
+    let dir = tempdir().unwrap();
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.automated_conv_retention_days = 1;
+    cfg.interactive_conv_archive_days = 14;
+    cfg.automated_conv_delete = false;
+
+    let mut daemon = BaldricDaemon::new(
+        cfg.clone(),
+        RecordingTelegram::new(),
+        FakeDispatcher::default(),
+        false,
+    )
+    .unwrap();
+
+    let now = utc_now();
+    let old_auto_iso = format_iso(now - chrono::Duration::hours(36));
+    let recent_auto_iso = format_iso(now - chrono::Duration::hours(6));
+    let recent_inter_iso = format_iso(now - chrono::Duration::days(5));
+    let stale_inter_iso = format_iso(now - chrono::Duration::days(20));
+
+    // Bind one stale interactive conversation to an active chat route so it stays protected.
+    let route = RouteId::discord("999001");
+    daemon
+        .db
+        .upsert_chat_route(
+            &route,
+            "",
+            "Active repo thread",
+            "repo",
+            "baldric",
+            "",
+            "proj-1",
+            "conv-inter-routed",
+            "",
+        )
+        .unwrap();
+
+    daemon.dispatcher.listed_convs = vec![
+        json!({
+            "id": "conv-auto-old",
+            "metadata": {"tags": ["baldric", "ingest"]},
+            "annotations": {"title": "baldric ingest 2026-12-12", "archived": false},
+            "state": {"runState": "RUN_STATE_IDLE", "updateTime": old_auto_iso}
+        }),
+        json!({
+            "id": "conv-auto-recent",
+            "metadata": {"tags": ["baldric", "brief"]},
+            "annotations": {"title": "baldric daily brief", "archived": false},
+            "state": {"runState": "RUN_STATE_IDLE", "updateTime": recent_auto_iso}
+        }),
+        json!({
+            "id": "conv-inter-recent",
+            "metadata": {"tags": ["baldric", "overseer"]},
+            "annotations": {"title": "baldric overseer", "archived": false},
+            "state": {"runState": "RUN_STATE_IDLE", "updateTime": recent_inter_iso}
+        }),
+        json!({
+            "id": "conv-inter-stale",
+            "metadata": {"tags": ["baldric", "worker"]},
+            "annotations": {"title": "baldric worker old", "archived": false},
+            "state": {"runState": "RUN_STATE_IDLE", "updateTime": stale_inter_iso}
+        }),
+        json!({
+            "id": "conv-inter-pinned",
+            "metadata": {"tags": ["baldric", "worker"]},
+            "annotations": {"title": "baldric worker pinned", "archived": false, "pinned": true},
+            "state": {"runState": "RUN_STATE_IDLE", "updateTime": stale_inter_iso}
+        }),
+        json!({
+            "id": "conv-inter-routed",
+            "metadata": {"tags": ["baldric", "repo"]},
+            "annotations": {"title": "baldric repo: baldric", "archived": false},
+            "state": {"runState": "RUN_STATE_IDLE", "updateTime": stale_inter_iso}
+        }),
+        json!({
+            "id": "conv-user-personal",
+            "metadata": {"tags": []},
+            "annotations": {"title": "Personal scratchpad", "archived": false},
+            "state": {"runState": "RUN_STATE_IDLE", "updateTime": stale_inter_iso}
+        }),
+    ];
+
+    // Enqueue a dream_trigger with 0 memory deltas; Tier-0 Dreamer should STILL run conversation hygiene!
+    daemon
+        .db
+        .set_kv("last_dreamed_at", &format_iso(now + chrono::Duration::minutes(5)))
+        .unwrap();
+    daemon
+        .db
+        .enqueue_event(
+            "schedule",
+            "dream_trigger",
+            &json!({"reason": "nightly", "manual": false}),
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+    let rep = daemon.tick(Some(0)).unwrap();
+    assert!(rep.dispatched_run.is_some());
+    // 0 LLM calls because no memory deltas existed, yet stale conversations were archived!
+    assert_eq!(daemon.dispatcher.new_calls.len(), 0);
+    assert_eq!(
+        daemon.dispatcher.archived_convs,
+        vec!["conv-inter-stale".to_string(), "conv-auto-old".to_string()]
+    );
+    assert!(daemon.dispatcher.deleted_convs.is_empty());
+
+    // Verify delete_automated mode deletes ONLY stale automated conversations and still only archives interactive ones.
+    let mut disp2 = FakeDispatcher {
+        listed_convs: vec![
+            json!({
+                "id": "conv-auto-del",
+                "metadata": {"tags": ["baldric", "ingest"]},
+                "annotations": {"title": "baldric ingest old", "archived": false},
+                "state": {"runState": "RUN_STATE_IDLE", "updateTime": old_auto_iso}
+            }),
+            json!({
+                "id": "conv-inter-del-test",
+                "metadata": {"tags": ["baldric", "worker"]},
+                "annotations": {"title": "baldric worker old 2", "archived": false},
+                "state": {"runState": "RUN_STATE_IDLE", "updateTime": stale_inter_iso}
+            }),
+        ],
+        ..Default::default()
+    };
+    let mut opts = ConvCleanupOpts::from_config(&cfg);
+    opts.delete_automated = true;
+    opts.now_utc = Some(now);
+    let summary = cleanup_stale_conversations(&cfg, &daemon.db, &mut disp2, &opts).unwrap();
+    assert_eq!(summary.automated_deleted, 1);
+    assert_eq!(summary.interactive_archived, 1);
+    assert_eq!(disp2.deleted_convs, vec!["conv-auto-del".to_string()]);
+    assert_eq!(disp2.archived_convs, vec!["conv-inter-del-test".to_string()]);
 }

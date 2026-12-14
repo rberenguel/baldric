@@ -33,8 +33,9 @@ You run only when no Intake or Worker runs are active (enforced by `baldricd`), 
    - If `PREFERENCES.md` exceeds 50 lines, prune/move domain-specific notes into `topics/*.md`.
    - Run `/Users/ruben/code/baldric/bin/baldric topic audit` to confirm zero orphans, zero dangling index entries, and all caps respected.
 
-3. **Archive & Brief:**
+3. **Archive, Conversation Hygiene & Brief:**
    - Run `/Users/ruben/code/baldric/bin/baldric task archive-done`.
+   - Run `/Users/ruben/code/baldric/bin/baldric conv-cleanup` (if not already run by Tier-0) to archive (or delete when configured with `--delete-automated`) automated intake/brief/review/dreamer conversations older than 1 day via Antigravity's `ConversationService`, while keeping interactive chat/thread/worker conversations longer (only archiving idle non-pinned/non-active ones older than 14 days).
    - Rewrite `~/.baldric/BRIEF.md` concisely:
      - Active tasks (`open` / `in_progress`)
      - Stalled `blocked` tasks needing user attention

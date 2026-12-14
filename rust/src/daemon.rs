@@ -19,6 +19,7 @@ use crate::db::{format_iso, parse_iso, utc_now, utc_now_iso, BaldricDB, Event, L
 use crate::discord::{
     approval_components, DiscordClient, DiscordEvent, DiscordTransport, NullDiscordTransport,
 };
+use crate::hygiene::{cleanup_stale_conversations, current_calendar_day, ConvCleanupOpts};
 use crate::ingest::run_deterministic_ingest;
 use crate::ledger::{format_ledger_telegram, ledger_maintenance, parse_duration, render_ledger_markdown};
 use crate::locks::is_locked;
@@ -33,9 +34,9 @@ use crate::projects::{
     scan_antigravity_conversations, scan_code_projects, HarvestedReply,
 };
 use crate::prompts::{
-    build_brief_prompt, build_dreamer_prompt, build_ingest_prompt, build_intake_followup_prompt,
-    build_intake_prompt, build_weekly_review_prompt, build_worker_followup_prompt,
-    build_worker_prompt,
+    build_brief_prompt, build_dreamer_prompt, build_ingest_followup_prompt, build_ingest_prompt,
+    build_intake_followup_prompt, build_intake_prompt, build_repo_worker_prompt,
+    build_weekly_review_prompt, build_worker_followup_prompt, build_worker_prompt,
 };
 use crate::reminders::{flush_reminder_completions, sync_apple_reminders};
 use crate::route::{
@@ -2945,23 +2946,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 (ask.clone(), Vec::new())
             };
 
-        let files_section = if staged_files.is_empty() {
-            String::new()
-        } else {
-            let lines: Vec<String> = staged_files
-                .iter()
-                .map(|p| format!("- `{}`", p.display()))
-                .collect();
-            format!(
-                "\n\nAttached files (staged inside this workspace — read directly with read_file):\n{}",
-                lines.join("\n")
-            )
-        };
-
-        let prompt = format!(
-            "[Forwarded via Baldric from Ruben on Telegram]\n\n{final_ask}{files_section}\n\n\
-            (Work directly in this repository workspace and end with a concise summary of what you found or changed so Baldric can report back on Telegram.)"
-        );
+        let prompt = build_repo_worker_prompt(&self.cfg, &final_ask, &staged_files, route.as_ref());
 
         let mut prev_step: i64 = -1;
         let res = if !force_new && !conv_id.is_empty() {
@@ -3280,6 +3265,35 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let manual = events
             .iter()
             .any(|e| e.payload.get("manual").and_then(|v| v.as_bool()).unwrap_or(false));
+
+        // Tier-0 conversation hygiene: archive/delete stale automated conversations (>1d)
+        // and archive old idle interactive threads (>14d) at 0 tokens every night.
+        let cleanup_opts = ConvCleanupOpts::from_config(&self.cfg);
+        let cleanup_note = match cleanup_stale_conversations(
+            &self.cfg,
+            &self.db,
+            &mut self.dispatcher,
+            &cleanup_opts,
+        ) {
+            Ok(c) => {
+                let total = c.automated_archived + c.automated_deleted + c.interactive_archived;
+                if total > 0 {
+                    let msg = format!(
+                        "conv hygiene: auto_archived={} auto_deleted={} interactive_archived={}",
+                        c.automated_archived, c.automated_deleted, c.interactive_archived
+                    );
+                    self.log_info(&format!("Dreamer Tier-0 {msg}"));
+                    Some(msg)
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                self.log_info(&format!("Dreamer Tier-0 conv hygiene skipped: {e}"));
+                None
+            }
+        };
+
         let deltas = scan_dream_deltas(&self.cfg.paths(), &self.db, &self.cfg)?;
         let has_work = !deltas.changed_tasks.is_empty()
             || !deltas.done_to_archive.is_empty()
@@ -3294,11 +3308,11 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             || deltas.health.preferences_over_cap;
         if !manual && !has_work {
             self.db.set_kv("last_dreamed_at", &utc_now_iso())?;
-            self.db.finish_run(
-                &run_id,
-                "done",
-                "no dream deltas since last_dreamed_at (0 tokens)",
-            )?;
+            let summary = match cleanup_note {
+                Some(note) => format!("no dream deltas since last_dreamed_at (0 tokens; {note})"),
+                None => "no dream deltas since last_dreamed_at (0 tokens)".to_string(),
+            };
+            self.db.finish_run(&run_id, "done", &summary)?;
             return Ok(Some(run_id));
         }
 
@@ -3382,27 +3396,81 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 
         summary.gmail_due = gmail_due;
         summary.gcalendar_due = gcalendar_due;
-        let prompt = build_ingest_prompt(&self.cfg, &self.db, &run_id, &summary);
-        let mut parts = Vec::new();
-        if gmail_due {
-            parts.push("gmail".to_string());
-        }
-        if gcalendar_due {
-            parts.push("calendar".to_string());
-        }
-        if !summary.raw_candidates.is_empty() {
-            parts.push(format!("{} raw", summary.raw_candidates.len()));
-        }
-        let title = if parts.is_empty() {
-            "baldric ingest".to_string()
+
+        const INGEST_SESSION_KEY: &str = "ingest_session";
+        let now_dt = utc_now();
+        let now_iso = format_iso(now_dt);
+        let today = current_calendar_day(&self.cfg.timezone, now_dt);
+        let force_new = events.iter().any(|e| {
+            e.payload
+                .get("force_new_conversation")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+        let title = format!("baldric ingest {today}");
+
+        // Reuse a single automated ingest conversation per calendar day; rotate only when
+        // a new calendar day starts (or if follow-up delivery fails).
+        let existing_session: Option<Value> = if force_new {
+            None
         } else {
-            format!("baldric ingest ({})", parts.join(" + "))
+            self.db
+                .get_kv(INGEST_SESSION_KEY)?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
         };
+        let reusable: Option<(String, i64, String)> = existing_session.and_then(|s| {
+            let cid = s.get("conversation_id")?.as_str()?.trim().to_string();
+            let day = s.get("day")?.as_str()?.trim().to_string();
+            if cid.is_empty() || day != today {
+                return None;
+            }
+            let turns = s.get("turns").and_then(|v| v.as_i64()).unwrap_or(1);
+            let created_at = s
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&now_iso)
+                .to_string();
+            Some((cid, turns, created_at))
+        });
+
+        if let Some((cid, prev_turns, created_at)) = reusable {
+            let start_step = extract_token_usage(&self.cfg.brain_dir, &cid, -1, None).end_step;
+            let followup = build_ingest_followup_prompt(&self.cfg, &self.db, &run_id, &summary);
+            let res = self
+                .dispatcher
+                .send_message_as_user(&cid, &followup, Some(&model), &title);
+            if res.ok {
+                self.db.attach_run_conversation(&run_id, &cid)?;
+                let _ = self.db.set_kv(
+                    &format!("run_usage_meta:{run_id}"),
+                    &json!({"start_step": start_step}).to_string(),
+                );
+                let updated = json!({
+                    "conversation_id": cid,
+                    "day": today,
+                    "turns": prev_turns + 1,
+                    "created_at": created_at,
+                    "last_used_at": now_iso,
+                });
+                self.db.set_kv(INGEST_SESSION_KEY, &updated.to_string())?;
+                self.log_info(&format!(
+                    "Continued daily ingest run={run_id} conv={cid} day={today} turn={}",
+                    prev_turns + 1
+                ));
+                return Ok(Some(run_id));
+            }
+            self.log_info(&format!(
+                "Daily ingest conv={cid} rejected follow-up ({}); rotating to fresh conversation",
+                res.error
+            ));
+        }
+
+        let prompt = build_ingest_prompt(&self.cfg, &self.db, &run_id, &summary);
         let res = self.dispatcher.new_conversation(
             &prompt,
             &model,
             &title,
-            &["baldric".into(), "ingest".into()],
+            &["baldric".into(), "ingest".into(), "automated".into()],
         );
         if !res.ok {
             self.db.requeue_run_events(&run_id)?;
@@ -3412,7 +3480,23 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         }
         if !res.conversation_id.is_empty() {
             self.db.attach_run_conversation(&run_id, &res.conversation_id)?;
+            let _ = self.db.set_kv(
+                &format!("run_usage_meta:{run_id}"),
+                &json!({"start_step": -1}).to_string(),
+            );
+            let session = json!({
+                "conversation_id": res.conversation_id,
+                "day": today,
+                "turns": 1,
+                "created_at": now_iso,
+                "last_used_at": now_iso,
+            });
+            self.db.set_kv(INGEST_SESSION_KEY, &session.to_string())?;
         }
+        self.log_info(&format!(
+            "Started fresh daily ingest run={run_id} conv={} day={today}",
+            res.conversation_id
+        ));
         Ok(Some(run_id))
     }
 

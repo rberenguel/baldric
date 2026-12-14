@@ -3,13 +3,237 @@
 use chrono::Duration;
 use serde_json::json;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::BaldricConfig;
 use crate::db::{format_iso, parse_iso, utc_now, utc_now_iso, BaldricDB, Event, LedgerItem, TopicHit};
 use crate::ingest::IngestSummary;
 use crate::memory::{find_stalled_blocked_tasks, list_tasks, scan_dream_deltas, surface_relevant_topics};
 use crate::usage::{format_usage_one_liner, summarize_usage, sync_unrecorded_usage};
+
+/// Distinct Baldric agent roles used to tailor prompt instructions and filter PREFERENCES.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptRole {
+    Overseer,
+    Ingest,
+    Brief,
+    Review,
+    Dreamer,
+    Worker,
+    RepoWorker,
+}
+
+impl PromptRole {
+    fn tag_names(self) -> &'static [&'static str] {
+        match self {
+            PromptRole::Overseer => &["overseer", "intake"],
+            PromptRole::Ingest => &["ingest"],
+            PromptRole::Brief => &["brief", "daily-brief"],
+            PromptRole::Review => &["review", "weekly-review"],
+            PromptRole::Dreamer => &["dreamer"],
+            PromptRole::Worker => &["worker", "task"],
+            PromptRole::RepoWorker => &["repo_worker", "repo-worker", "repo", "coding"],
+        }
+    }
+}
+
+fn line_explicit_role_match(lower: &str, role: PromptRole) -> Option<bool> {
+    let mut found_tag = false;
+    let mut matched = false;
+    for tok in lower.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ')' | '(' | '`' | ']'));
+        let tag_val = clean
+            .strip_prefix("#role:")
+            .or_else(|| clean.strip_prefix("#scope:"))
+            .or_else(|| clean.strip_prefix("#only:"));
+        if let Some(val) = tag_val {
+            found_tag = true;
+            for part in val.split(',') {
+                let p = part.trim();
+                if p == "all" || p == "global" || role.tag_names().contains(&p) {
+                    matched = true;
+                }
+            }
+        }
+    }
+    if found_tag {
+        Some(matched)
+    } else {
+        None
+    }
+}
+
+fn bullet_allowed_for_role(section_lower: &str, bullet_lower: &str, role: PromptRole) -> bool {
+    if role == PromptRole::Dreamer {
+        return true;
+    }
+    if let Some(explicit) = line_explicit_role_match(bullet_lower, role) {
+        return explicit;
+    }
+    if let Some(explicit) = line_explicit_role_match(section_lower, role) {
+        return explicit;
+    }
+
+    // 1. Daily brief formatting rules -> Brief only (Dreamer already returned true).
+    if section_lower.contains("daily brief")
+        || section_lower.contains("briefs")
+        || bullet_lower.contains("daily brief")
+        || bullet_lower.contains("changed since last brief")
+        || bullet_lower.contains("pad briefs")
+    {
+        return role == PromptRole::Brief;
+    }
+
+    // 2. Weekly review rules -> Review only.
+    if section_lower.contains("weekly review") || bullet_lower.contains("weekly review") {
+        return role == PromptRole::Review;
+    }
+
+    // 3. Cross-repo / repo-dispatch delegation rules -> Overseer only
+    //    (RepoWorker gets its concise-reply instruction directly in build_repo_worker_prompt).
+    if section_lower.contains("repo-dispatch")
+        || section_lower.contains("repo dispatch")
+        || bullet_lower.contains("repo-dispatch")
+        || bullet_lower.contains("cross-repo")
+        || bullet_lower.contains("separate agent delegation")
+    {
+        return role == PromptRole::Overseer;
+    }
+
+    // 4. Model routing rules -> Overseer only.
+    if bullet_lower.contains("route routine triage")
+        || bullet_lower.contains("cheap models")
+        || bullet_lower.contains("reserve heavy models")
+        || bullet_lower.contains("flash_lite")
+    {
+        return role == PromptRole::Overseer;
+    }
+
+    // 5. Timer semantics -> Overseer and Worker.
+    if bullet_lower.contains("timers:")
+        || bullet_lower.contains("mode=remind")
+        || bullet_lower.contains("mode=execute")
+    {
+        return matches!(role, PromptRole::Overseer | PromptRole::Worker);
+    }
+
+    // 6. Calendar / on-call interpretation rules -> Overseer, Ingest, Brief, Review.
+    if section_lower.contains("calendar")
+        || bullet_lower.contains("calendar:")
+        || bullet_lower.contains("rb oncall")
+        || bullet_lower.contains("on-call")
+        || bullet_lower.contains("gcalendar")
+    {
+        return matches!(
+            role,
+            PromptRole::Overseer | PromptRole::Ingest | PromptRole::Brief | PromptRole::Review
+        );
+    }
+
+    // 7. Coding / development rules -> Worker & RepoWorker.
+    if section_lower.contains("coding")
+        || section_lower.contains("development")
+        || section_lower.contains("engineering")
+    {
+        return matches!(role, PromptRole::Worker | PromptRole::RepoWorker);
+    }
+
+    // 8. State directory & schedule/Mac access -> internal Baldric roles, not external RepoWorker.
+    if bullet_lower.contains("state directory")
+        || bullet_lower.contains("~/.baldric")
+        || bullet_lower.contains("schedule / mac access")
+        || bullet_lower.contains("on my mac")
+        || bullet_lower.contains("at the office")
+    {
+        return role != PromptRole::RepoWorker;
+    }
+
+    // 9. Telegram / start-quiet rules -> internal Baldric roles, not external RepoWorker.
+    if bullet_lower.contains("start quiet") || bullet_lower.contains("telegram") {
+        return role != PromptRole::RepoWorker;
+    }
+
+    // 10. Approval / external side effects -> Overseer, Worker, RepoWorker.
+    if bullet_lower.contains("ask for approval") || bullet_lower.contains("external side effects") {
+        return matches!(
+            role,
+            PromptRole::Overseer | PromptRole::Worker | PromptRole::RepoWorker
+        );
+    }
+
+    // 11. Any other user-defined global rule stays intact across all roles.
+    true
+}
+
+/// Filter `PREFERENCES.md` content so each role only receives its relevant sections and shared global rules.
+/// `PromptRole::Dreamer` receives the full raw file so it can audit and maintain `PREFERENCES.md`.
+pub fn filter_preferences_for_role(raw: &str, role: PromptRole) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "(missing)" {
+        return String::new();
+    }
+    if role == PromptRole::Dreamer {
+        return trimmed.to_string();
+    }
+
+    let mut sections: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut cur_heading: Option<String> = None;
+    let mut cur_lines: Vec<String> = Vec::new();
+
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.is_empty() || (t.starts_with("<!--") && t.ends_with("-->")) {
+            continue;
+        }
+        if t.starts_with("# ") && !t.starts_with("## ") {
+            // Skip top-level `# Preferences & Direct Rules` header to keep prompts lean.
+            continue;
+        }
+        if t.starts_with("## ") || t.starts_with("### ") {
+            if !cur_lines.is_empty() {
+                sections.push((cur_heading.take(), std::mem::take(&mut cur_lines)));
+            }
+            cur_heading = Some(t.to_string());
+            continue;
+        }
+        let sec_lower = cur_heading
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        let line_lower = t.to_lowercase();
+        if bullet_allowed_for_role(&sec_lower, &line_lower, role) {
+            cur_lines.push(line.to_string());
+        }
+    }
+    if !cur_lines.is_empty() {
+        sections.push((cur_heading, cur_lines));
+    }
+
+    let mut out = Vec::new();
+    for (heading, lines) in sections {
+        if lines.is_empty() {
+            continue;
+        }
+        if let Some(h) = heading {
+            out.push(h);
+        }
+        out.extend(lines);
+    }
+    out.join("\n")
+}
+
+pub fn read_preferences_for_role(cfg: &BaldricConfig, role: PromptRole) -> String {
+    let raw = read_capped(&cfg.paths().preferences_file(), cfg.max_preferences_lines + 10);
+    filter_preferences_for_role(&raw, role)
+}
+
+fn format_preferences_section(title: &str, prefs: &str) -> String {
+    if prefs.trim().is_empty() {
+        String::new()
+    } else {
+        format!("## {title}\n{prefs}\n\n")
+    }
+}
 
 fn read_capped(path: &Path, max_lines: usize) -> String {
     let Ok(text) = fs::read_to_string(path) else {
@@ -271,7 +495,8 @@ pub fn build_intake_prompt(
     let paths = cfg.paths();
     let hits = surface_relevant_topics(&paths, db, &query_parts.join(" "), cfg.top_k_topics)
         .unwrap_or_default();
-    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let prefs = read_preferences_for_role(cfg, PromptRole::Overseer);
+    let prefs_section = format_preferences_section("PREFERENCES.md (Relevant Rules)", &prefs);
     let reported = read_capped(&paths.reported_file(), 20);
     let active_tasks = summarize_active_tasks(cfg);
     let tracked_repos = db
@@ -304,10 +529,7 @@ pub fn build_intake_prompt(
 You stay in the loop across ALL Telegram threads, delegated repo completions, background workers, and timers in this persistent conversation.\n\n\
 State home: `{home}`\n\
 CLI helper: `{baldric_bin}`\n\n\
-## PREFERENCES.md (Always Loaded)\n\
-{prefs}\n\
-{bound_topics_section}\n\
-## Top Relevant Topic Pointers (read_file only if needed)\n\
+{prefs_section}{bound_topics_section}## Top Relevant Topic Pointers (read_file only if needed)\n\
 {pointers}\n\n\
 ## Active Tasks\n\
 {active_tasks}\n\n\
@@ -399,7 +621,8 @@ pub fn build_worker_prompt(
         task_text.chars().take(500).collect::<String>()
     );
     let hits = surface_relevant_topics(&paths, db, &query, cfg.top_k_topics).unwrap_or_default();
-    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let prefs = read_preferences_for_role(cfg, PromptRole::Worker);
+    let prefs_section = format_preferences_section("PREFERENCES.md (Relevant Rules)", &prefs);
     let baldric_bin = baldric_bin_str(cfg);
 
     let trigger_section = if let Some(ev) = trigger_event {
@@ -418,9 +641,7 @@ pub fn build_worker_prompt(
 State home: `{home}`\n\
 Task file: `{tpath}`\n\
 CLI helper: `{baldric_bin}`\n\n\
-## PREFERENCES.md\n\
-{prefs}\n\n\
-## Top Relevant Topic Pointers (read_file only if needed)\n\
+{prefs_section}## Top Relevant Topic Pointers (read_file only if needed)\n\
 {pointers}\n\n\
 ## Task File\n\
 {task_text}\n\
@@ -465,7 +686,7 @@ pub fn build_dreamer_prompt(cfg: &BaldricConfig, db: &BaldricDB, run_id: &str) -
         .as_ref()
         .and_then(|d| serde_json::to_string_pretty(d).ok())
         .unwrap_or_else(|| "{}".into());
-    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let prefs = read_preferences_for_role(cfg, PromptRole::Dreamer);
     let index_text = read_capped(&paths.index_file(), 120);
     let baldric_bin = baldric_bin_str(cfg);
 
@@ -489,6 +710,7 @@ CLI helper: `{baldric_bin}`\n\n\
 2. **Pass 2 — Merge in place:** For each affected topic, read `topics/<name>.md`, merge/deduplicate/prune superseded bullets in place (`#direct` overrides older inferred notes), cap each topic at <= {max_top} lines (split into two files if over cap), write via `{baldric_bin} topic write <slug> --description \"...\" --entities \"...\"`, and keep `PREFERENCES.md` under {max_pref} lines.\n\
 3. **Housekeeping:**\n\
    - Run `{baldric_bin} task archive-done` to move closed tasks to `archive/`.\n\
+   - Run `{baldric_bin} conv-cleanup` (if not already run by Tier-0) to archive stale automated ingest/brief/dreamer conversations (>1d) and old idle interactive threads per policy.\n\
    - Refresh `{brief}` with open tasks, stalled blocked items, and notable updates.\n\
    - Only send a Telegram digest if there are stalled items or meaningful updates (`start quiet`).\n\
 4. **Finish:**\n\
@@ -502,20 +724,13 @@ CLI helper: `{baldric_bin}`\n\n\
     )
 }
 
-pub fn build_ingest_prompt(
+fn build_ingest_external_sections(
     cfg: &BaldricConfig,
     db: &BaldricDB,
-    run_id: &str,
     summary: &IngestSummary,
-) -> String {
-    let paths = cfg.paths();
-    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
-    let open_items = db
-        .list_ledger_items(Some(&["open", "in_progress", "waiting", "snoozed"]), false, 60)
-        .unwrap_or_default();
-    let baldric_bin = baldric_bin_str(cfg);
-    let today = utc_now_iso()[..10].to_string();
-
+    baldric_bin: &str,
+    today: &str,
+) -> (String, String) {
     let mut gmail_section = String::new();
     if summary.gmail_due && cfg.gmail_enabled {
         let last_ep = db.get_kv("last_gmail_ingest_epoch").ok().flatten();
@@ -548,6 +763,26 @@ pub fn build_ingest_prompt(
         );
     }
 
+    (gmail_section, calendar_section)
+}
+
+pub fn build_ingest_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    summary: &IngestSummary,
+) -> String {
+    let paths = cfg.paths();
+    let prefs = read_preferences_for_role(cfg, PromptRole::Ingest);
+    let prefs_section = format_preferences_section("PREFERENCES.md (Relevant Rules)", &prefs);
+    let open_items = db
+        .list_ledger_items(Some(&["open", "in_progress", "waiting", "snoozed"]), false, 60)
+        .unwrap_or_default();
+    let baldric_bin = baldric_bin_str(cfg);
+    let today = utc_now_iso()[..10].to_string();
+    let (gmail_section, calendar_section) =
+        build_ingest_external_sections(cfg, db, summary, &baldric_bin, &today);
+
     let sync_meta = json!({
         "since_iso": summary.since_iso,
         "maintenance": summary.maintenance,
@@ -566,9 +801,7 @@ pub fn build_ingest_prompt(
         "You are **baldric Ingest** (run `{run_id}`). Follow the `baldric-ingest` skill in `{repo}/.agents/skills/baldric-ingest/SKILL.md`.\n\n\
 State home: `{home}`\n\
 CLI helper: `{baldric_bin}`\n\n\
-## PREFERENCES.md\n\
-{prefs}\n\n\
-## Existing Active/Snoozed Ledger Items (deduplicate against these!)\n\
+{prefs_section}## Existing Active/Snoozed Ledger Items (deduplicate against these!)\n\
 {ledger}\n\n\
 ## Tracked Projects State\n\
 {proj_state}\n\n\
@@ -599,6 +832,92 @@ CLI helper: `{baldric_bin}`\n\n\
     )
 }
 
+/// Slim delta prompt for Turns 2..N on the same-day daily ingest conversation.
+/// Omits PREFERENCES.md, SKILL preamble, and Tracked Projects State since they are already in Turn 1.
+pub fn build_ingest_followup_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    summary: &IngestSummary,
+) -> String {
+    let open_items = db
+        .list_ledger_items(Some(&["open", "in_progress", "waiting", "snoozed"]), false, 60)
+        .unwrap_or_default();
+    let baldric_bin = baldric_bin_str(cfg);
+    let today = utc_now_iso()[..10].to_string();
+    let (gmail_section, calendar_section) =
+        build_ingest_external_sections(cfg, db, summary, &baldric_bin, &today);
+
+    let sync_meta = json!({
+        "since_iso": summary.since_iso,
+        "upserted_by_source": summary.upserted_by_source,
+        "prefilter": summary.prefilter,
+        "needs_llm_triage": summary.needs_llm_triage,
+        "gmail_due": summary.gmail_due,
+        "gcalendar_due": summary.gcalendar_due,
+    });
+    let sync_json = serde_json::to_string_pretty(&sync_meta).unwrap_or_else(|_| "{}".into());
+    let cands_json =
+        serde_json::to_string_pretty(&summary.raw_candidates).unwrap_or_else(|_| "[]".into());
+
+    format!(
+        "[Baldric Ingest turn | run `{run_id}`]\n\
+## Existing Active/Snoozed Ledger Items\n\
+{ledger}\n\n\
+## Tier-0 / Tier-0.5 Sync Summary\n\
+```json\n\
+{sync_json}\n\
+```\n\n\
+## New Raw Intake Candidates (since {since})\n\
+```json\n\
+{cands_json}\n\
+```\n\
+{gmail_section}{calendar_section}\n\
+Apply your established Baldric Ingest rules (deduplicate against ledger, stay quiet unless urgent P0 <2h), then finish cleanly:\n\
+- `{baldric_bin} ingest-mark`\n\
+- `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
+        ledger = format_ledger_for_prompt(&open_items),
+        since = summary.since_iso,
+    )
+}
+
+/// Tailored prompt for cross-repo `repo_worker` delegations.
+/// Only injects the ask, staged workspace files, concise-bullets instruction, and any
+/// `RepoWorker`-relevant global/coding rules from PREFERENCES.md (never brief/calendar/timer/routing rules).
+pub fn build_repo_worker_prompt(
+    cfg: &BaldricConfig,
+    final_ask: &str,
+    staged_files: &[PathBuf],
+    route: Option<&crate::route::RouteId>,
+) -> String {
+    let surface_name = route
+        .map(|r| r.surface().display_name())
+        .unwrap_or("Telegram");
+    let files_section = if staged_files.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = staged_files
+            .iter()
+            .map(|p| format!("- `{}`", p.display()))
+            .collect();
+        format!(
+            "\n\nAttached files (staged inside this workspace — read directly with read_file):\n{}",
+            lines.join("\n")
+        )
+    };
+    let prefs = read_preferences_for_role(cfg, PromptRole::RepoWorker);
+    let prefs_section = if prefs.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\nRelevant preferences:\n{prefs}")
+    };
+
+    format!(
+        "[Forwarded via Baldric from Ruben on {surface_name}]\n\n{final_ask}{files_section}{prefs_section}\n\n\
+        (Work directly in this repository workspace and end with a short, concise summary — brief bullets only, no long write-ups — so Baldric can report back on {surface_name}.)"
+    )
+}
+
 pub fn build_brief_prompt(
     cfg: &BaldricConfig,
     db: &BaldricDB,
@@ -610,7 +929,8 @@ pub fn build_brief_prompt(
     let last_brief = db
         .get_kv_or("last_brief_at", "1970-01-01T00:00:00Z")
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
-    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let prefs = read_preferences_for_role(cfg, PromptRole::Brief);
+    let prefs_section = format_preferences_section("PREFERENCES.md (Relevant Rules)", &prefs);
     let reported = read_capped(&paths.reported_file(), 15);
     let active_ledger = db
         .list_ledger_items(Some(&["open", "in_progress", "waiting"]), false, 50)
@@ -693,9 +1013,7 @@ pub fn build_brief_prompt(
 State home: `{home}`\n\
 Brief file: `{brief}`\n\
 CLI helper: `{baldric_bin}`\n\n\
-## PREFERENCES.md\n\
-{prefs}\n\n\
-## Prioritized Action Ledger (open / in_progress / waiting)\n\
+{prefs_section}## Prioritized Action Ledger (open / in_progress / waiting)\n\
 {ledger}\n\n\
 ## Ledger State Changes Since Last Brief ({last_brief})\n\
 ```json\n\
@@ -744,7 +1062,8 @@ pub fn build_weekly_review_prompt(
     let week_ago = format_iso(now - Duration::days(7));
     let stale_cutoff = now - Duration::days(14);
 
-    let prefs = read_capped(&paths.preferences_file(), cfg.max_preferences_lines + 10);
+    let prefs = read_preferences_for_role(cfg, PromptRole::Review);
+    let prefs_section = format_preferences_section("PREFERENCES.md (Relevant Rules)", &prefs);
     let index_text = read_capped(&paths.index_file(), 80);
     let week_history = db
         .get_ledger_history(None, Some(&week_ago), 60)
@@ -818,9 +1137,7 @@ pub fn build_weekly_review_prompt(
         "You are **baldric Chief of Staff — Weekly Review** (run `{run_id}`, week ending `{today}`). Follow `.agents/skills/baldric-review/SKILL.md`.\n\n\
 State home: `{home}`\n\
 CLI helper: `{baldric_bin}`\n\n\
-## PREFERENCES.md\n\
-{prefs}\n\n\
-## Projects Active This Week\n\
+{prefs_section}## Projects Active This Week\n\
 {moved_str}\n\n\
 ## Projects Idle >14 Days With Open Leftovers\n\
 {stale_str}\n\n\
@@ -845,4 +1162,121 @@ CLI helper: `{baldric_bin}`\n\n\
    - `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
         home = paths.home.display(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::load_config;
+    use crate::route::RouteId;
+    use tempfile::tempdir;
+
+    const SAMPLE_PREFS: &str = "\
+# Preferences & Direct Rules
+<!-- Keep under 50 lines. Always loaded at the start of every run. -->
+
+## Communication
+- Start quiet: only send a message when there is an outcome. #direct
+- Keep Telegram messages concise and scannable. #direct
+- Cross-repo / separate agent delegations (`repo-dispatch`): always explicitly instruct the target agent to keep its response short. #direct
+- Daily briefs: tight, zero-duplication format using numbered lists (no `L-xxx` IDs). Do NOT pad briefs by listing coding projects. #direct
+- Always use metric units and 24h time. #direct
+
+## Routing & Autonomy
+- Route routine triage, Q&A, and simple tasks to cheap models (`flash` / `flash_lite`). #direct
+- Reserve heavy models (`pro` / Neon) for complex reasoning, coding, or escalated tasks. #direct
+- Ask for approval before external side effects (emails, purchases, destructive changes). #direct
+- Timers: \"remind me\" MUST default to `mode=remind`. #direct
+
+## Environment
+- State directory: `~/.baldric/` #direct
+- Schedule / Mac access: on weekdays, assume Ruben is at the office (WFO). #direct
+- Calendar: on `RB oncall calendar`, only 12h timed blocks are on-call shifts. #direct
+- Custom brief-only note. #role:brief
+- Custom coding-only note. #role:worker,repo_worker
+";
+
+    #[test]
+    fn preferences_filtered_cleanly_per_role() {
+        let worker = filter_preferences_for_role(SAMPLE_PREFS, PromptRole::Worker);
+        assert!(!worker.contains("Daily briefs:"));
+        assert!(!worker.contains("repo-dispatch"));
+        assert!(!worker.contains("Route routine triage"));
+        assert!(!worker.contains("RB oncall calendar"));
+        assert!(!worker.contains("Custom brief-only note"));
+        assert!(worker.contains("Ask for approval before external side effects"));
+        assert!(worker.contains("Timers:"));
+        assert!(worker.contains("Always use metric units"));
+        assert!(worker.contains("Custom coding-only note"));
+
+        let repo = filter_preferences_for_role(SAMPLE_PREFS, PromptRole::RepoWorker);
+        assert!(!repo.contains("Daily briefs:"));
+        assert!(!repo.contains("repo-dispatch"));
+        assert!(!repo.contains("Route routine triage"));
+        assert!(!repo.contains("Timers:"));
+        assert!(!repo.contains("RB oncall calendar"));
+        assert!(!repo.contains("~/.baldric/"));
+        assert!(!repo.contains("Start quiet"));
+        assert!(repo.contains("Ask for approval before external side effects"));
+        assert!(repo.contains("Always use metric units"));
+        assert!(repo.contains("Custom coding-only note"));
+
+        let ingest = filter_preferences_for_role(SAMPLE_PREFS, PromptRole::Ingest);
+        assert!(!ingest.contains("Daily briefs:"));
+        assert!(!ingest.contains("repo-dispatch"));
+        assert!(!ingest.contains("Route routine triage"));
+        assert!(!ingest.contains("Timers:"));
+        assert!(!ingest.contains("Custom coding-only note"));
+        assert!(ingest.contains("RB oncall calendar"));
+        assert!(ingest.contains("Start quiet"));
+        assert!(ingest.contains("Always use metric units"));
+
+        let brief = filter_preferences_for_role(SAMPLE_PREFS, PromptRole::Brief);
+        assert!(brief.contains("Daily briefs:"));
+        assert!(brief.contains("Custom brief-only note"));
+        assert!(brief.contains("RB oncall calendar"));
+        assert!(brief.contains("Always use metric units"));
+        assert!(!brief.contains("repo-dispatch"));
+        assert!(!brief.contains("Route routine triage"));
+        assert!(!brief.contains("Timers:"));
+        assert!(!brief.contains("Custom coding-only note"));
+
+        let overseer = filter_preferences_for_role(SAMPLE_PREFS, PromptRole::Overseer);
+        assert!(overseer.contains("repo-dispatch"));
+        assert!(overseer.contains("Route routine triage"));
+        assert!(overseer.contains("Timers:"));
+        assert!(overseer.contains("RB oncall calendar"));
+        assert!(!overseer.contains("Daily briefs:"));
+        assert!(!overseer.contains("Custom brief-only note"));
+
+        // Dreamer keeps full raw PREFERENCES.md so it can audit/prune it.
+        let dreamer = filter_preferences_for_role(SAMPLE_PREFS, PromptRole::Dreamer);
+        assert!(dreamer.contains("Daily briefs:"));
+        assert!(dreamer.contains("repo-dispatch"));
+        assert!(dreamer.contains("# Preferences & Direct Rules"));
+    }
+
+    #[test]
+    fn repo_worker_prompt_is_tailored_and_surface_aware() {
+        let dir = tempdir().unwrap();
+        let cfg = load_config(Some(dir.path())).unwrap();
+        fs::create_dir_all(cfg.paths().home.clone()).unwrap();
+        fs::write(cfg.paths().preferences_file(), SAMPLE_PREFS).unwrap();
+
+        let route = RouteId::discord("123456");
+        let prompt = build_repo_worker_prompt(
+            &cfg,
+            "Fix failing parser test",
+            &[PathBuf::from(".baldric-handoff/spec.md")],
+            Some(&route),
+        );
+        assert!(prompt.contains("from Ruben on Discord"));
+        assert!(prompt.contains("brief bullets only, no long write-ups"));
+        assert!(prompt.contains(".baldric-handoff/spec.md"));
+        assert!(prompt.contains("Always use metric units"));
+        assert!(prompt.contains("Custom coding-only note"));
+        assert!(!prompt.contains("Daily briefs:"));
+        assert!(!prompt.contains("RB oncall calendar"));
+        assert!(!prompt.contains("~/.baldric/"));
+    }
 }

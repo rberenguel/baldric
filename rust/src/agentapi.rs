@@ -76,6 +76,14 @@ pub trait AgentDispatcher {
     }
 
     fn list_conversations(&self, page_size: usize, include_archived: bool) -> Vec<Value>;
+
+    fn archive_conversation(&mut self, _conversation_id: &str) -> Result<(), String> {
+        Err("archive_conversation not implemented".into())
+    }
+
+    fn delete_conversation(&mut self, _conversation_id: &str) -> Result<(), String> {
+        Err("delete_conversation not implemented".into())
+    }
 }
 
 fn uuid_re() -> &'static Regex {
@@ -152,6 +160,21 @@ pub fn extract_conversation_id_excluding(text: &str, prompt: &str) -> String {
 pub struct AntigravityDispatcher {
     pub agentapi_bin: String,
     pub project_id: String,
+}
+
+pub fn build_update_conversation_archive_body(conversation_id: &str) -> Value {
+    json!({
+        "conversationId": conversation_id,
+        "annotations": {
+            "archived": true
+        }
+    })
+}
+
+pub fn build_delete_conversation_body(conversation_id: &str) -> Value {
+    json!({
+        "conversationId": conversation_id
+    })
 }
 
 pub fn build_send_message_as_user_args(
@@ -441,11 +464,48 @@ impl AgentDispatcher for AntigravityDispatcher {
             .cloned()
             .unwrap_or_default()
     }
+
+    fn archive_conversation(&mut self, conversation_id: &str) -> Result<(), String> {
+        if conversation_id.trim().is_empty() {
+            return Err("empty conversation_id".into());
+        }
+        let Some((url, csrf)) = self.ls_endpoint("UpdateConversation") else {
+            return Err("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not set".into());
+        };
+        ureq::post(&url)
+            .timeout(Duration::from_secs(10))
+            .set("Content-Type", "application/json")
+            .set("Connect-Protocol-Version", "1")
+            .set("x-antigravity-csrf-token", &csrf)
+            .send_json(build_update_conversation_archive_body(conversation_id))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn delete_conversation(&mut self, conversation_id: &str) -> Result<(), String> {
+        if conversation_id.trim().is_empty() {
+            return Err("empty conversation_id".into());
+        }
+        let Some((url, csrf)) = self.ls_endpoint("DeleteConversation") else {
+            return Err("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not set".into());
+        };
+        ureq::post(&url)
+            .timeout(Duration::from_secs(10))
+            .set("Content-Type", "application/json")
+            .set("Connect-Protocol-Version", "1")
+            .set("x-antigravity-csrf-token", &csrf)
+            .send_json(build_delete_conversation_body(conversation_id))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_send_message_as_user_args, extract_conversation_id_excluding};
+    use super::{
+        build_delete_conversation_body, build_send_message_as_user_args,
+        build_update_conversation_archive_body, extract_conversation_id_excluding,
+    };
 
     #[test]
     fn send_message_as_user_omits_title_flag() {
@@ -464,5 +524,15 @@ mod tests {
             extract_conversation_id_excluding(output, prompt),
             "c08968b2-f80b-4951-b1a6-a696f0f738e0"
         );
+    }
+
+    #[test]
+    fn archive_and_delete_payloads_match_conversation_service_schema() {
+        let arch = build_update_conversation_archive_body("conv-abc");
+        assert_eq!(arch["conversationId"], "conv-abc");
+        assert_eq!(arch["annotations"]["archived"], true);
+
+        let del = build_delete_conversation_body("conv-xyz");
+        assert_eq!(del["conversationId"], "conv-xyz");
     }
 }
