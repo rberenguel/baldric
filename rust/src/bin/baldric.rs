@@ -19,12 +19,14 @@ use baldric::ingest::{
 };
 use baldric::ledger::{ledger_maintenance, parse_duration, render_ledger_markdown};
 use baldric::memory::{
-    archive_done_tasks, audit_memory_health, create_task, ensure_topic_exists, init_state,
-    list_tasks, parse_task_file, resolve_task_path, scan_dream_deltas, surface_relevant_topics,
-    sync_index_fts, update_task, write_topic, CreateTaskOpts, UpdateTaskOpts,
+    archive_done_tasks, audit_memory_health, create_task_with_route, ensure_topic_exists,
+    init_state, list_tasks, parse_task_file, resolve_task_path, scan_dream_deltas,
+    surface_relevant_topics, sync_index_fts, update_task, write_topic, CreateTaskOpts,
+    UpdateTaskOpts,
 };
 use baldric::projects::{scan_antigravity_conversations, scan_code_projects};
 use baldric::render::{render_dot, render_gnuplot, render_svg, RenderOpts};
+use baldric::route::RouteId;
 use baldric::telegram::{TelegramClient, TelegramTransport};
 use baldric::usage::{
     fmt_tok, record_run_usage, render_usage_html, repair_misattributed_runs, summarize_usage,
@@ -93,9 +95,9 @@ enum Cmd {
         task: Option<String>,
         #[arg(long)]
         dedup_key: Option<String>,
-        /// Target Telegram topic / message_thread_id (Threaded Mode)
+        /// Target route / thread (`<tid>`, `tg:<tid>`, or `dc:<channel_or_thread_id>`)
         #[arg(long)]
-        thread: Option<i64>,
+        thread: Option<String>,
     },
     /// Re-queue failed outbox messages for delivery
     OutboxRetry {
@@ -122,9 +124,9 @@ enum Cmd {
         model: Option<String>,
         #[arg(long)]
         new_conversation: bool,
-        /// Telegram message_thread_id to patch through to this Worker
+        /// Route / thread (`<tid>`, `tg:<tid>`, or `dc:<id>`) to patch through to this Worker
         #[arg(long)]
-        thread: Option<i64>,
+        thread: Option<String>,
     },
     /// Dispatch an instruction to another repository's Antigravity workspace
     RepoDispatch {
@@ -135,9 +137,9 @@ enum Cmd {
         new: bool,
         #[arg(long)]
         model: Option<String>,
-        /// Reply back into this Telegram message_thread_id when finished
+        /// Reply back into this route / thread (`<tid>`, `tg:<tid>`, or `dc:<id>`) when finished
         #[arg(long)]
-        thread: Option<i64>,
+        thread: Option<String>,
         /// Stage one or more local files into the target repo's `.baldric-handoff/` directory
         #[arg(long = "file")]
         files: Vec<String>,
@@ -160,9 +162,9 @@ enum Cmd {
         artifact: Vec<String>,
         #[arg(long)]
         run_id: Option<String>,
-        /// Override Telegram message_thread_id (auto-read from tasks/<slug>.md if omitted)
+        /// Override target route / thread (auto-read from tasks/<slug>.md if omitted)
         #[arg(long)]
-        thread: Option<i64>,
+        thread: Option<String>,
         /// Detach this Worker from the Telegram thread so future messages return to the Overseer
         #[arg(long)]
         detach: bool,
@@ -246,7 +248,7 @@ enum Cmd {
         #[arg(long)]
         dedup_day: bool,
         #[arg(long)]
-        thread: Option<i64>,
+        thread: Option<String>,
     },
     /// Record last_review_at = now
     ReviewMark,
@@ -308,9 +310,9 @@ enum TaskCmd {
         complexity: String,
         #[arg(long)]
         model: Option<String>,
-        /// Telegram message_thread_id that originated this task
+        /// Route / thread (`<tid>`, `tg:<tid>`, or `dc:<id>`) that originated this task
         #[arg(long)]
-        thread: Option<i64>,
+        thread: Option<String>,
         #[arg(long, default_value = "")]
         waiting_on: String,
         #[arg(long, default_value = "")]
@@ -558,9 +560,9 @@ enum ThreadCmd {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Bind an existing Telegram message_thread_id to a repo or memory topic
+    /// Bind an existing chat route (`<tid>`, `tg:<tid>`, or `dc:<channel_id>`) to a repo or memory topic
     Bind {
-        thread_id: i64,
+        thread_id: String,
         /// Target repo name or topic slug (or pass --topic <slug>)
         target: Option<String>,
         #[arg(long)]
@@ -570,13 +572,13 @@ enum ThreadCmd {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Unbind a Telegram thread so messages return to Baldric Intake
+    /// Unbind a chat route so messages return to Baldric Intake
     Unbind {
-        thread_id: i64,
+        thread_id: String,
     },
-    /// Reset the cached conversation context for a thread (or General brain if omitted)
+    /// Reset the cached conversation context for a route/thread (or General brain if omitted)
     Reset {
-        thread_id: Option<i64>,
+        thread_id: Option<String>,
     },
 }
 
@@ -914,8 +916,16 @@ fn main() -> Result<()> {
                 file_str = Some(s.clone());
                 meta_map.insert("file_path".into(), Value::String(s));
             }
-            if let Some(tid) = thread {
-                meta_map.insert("thread_id".into(), json!(tid));
+            let parsed_route = match thread.as_deref() {
+                Some(raw) => Some(RouteId::parse(raw)?),
+                None => None,
+            };
+            if let Some(r) = &parsed_route {
+                meta_map.insert("route_id".into(), Value::String(r.canonical()));
+                let tv = r.to_thread_json();
+                if !tv.is_null() {
+                    meta_map.insert("thread_id".into(), tv);
+                }
             }
             let meta = if meta_map.is_empty() {
                 None
@@ -925,7 +935,12 @@ fn main() -> Result<()> {
             if body.trim().is_empty() && file_str.is_none() {
                 bail!("baldric send requires message text and/or --file <path>");
             }
-            let oid = db.enqueue_outbox(
+            let channel = parsed_route
+                .as_ref()
+                .map(|r| r.surface().as_str())
+                .unwrap_or("telegram");
+            let oid = db.enqueue_outbox_on_channel(
+                channel,
                 &body,
                 &kind,
                 task.as_deref(),
@@ -935,10 +950,12 @@ fn main() -> Result<()> {
             print_json(&json!({
                 "outbox_id": oid,
                 "deduplicated": oid.is_none(),
+                "channel": channel,
                 "kind": kind,
                 "task_slug": task,
                 "file_path": file_str,
-                "thread_id": thread,
+                "thread_id": parsed_route.as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
+                "route_id": parsed_route.as_ref().map(|r| r.canonical()),
             }))?;
         }
 
@@ -983,12 +1000,19 @@ fn main() -> Result<()> {
             if new_conversation {
                 payload["force_new_conversation"] = Value::Bool(true);
             }
-            let resolved_thread = thread.or_else(|| {
-                let p = resolve_task_path(&cfg.paths(), &slug);
-                parse_task_file(&p).ok().and_then(|d| d.thread_id())
-            });
-            if let Some(tid) = resolved_thread {
-                payload["thread_id"] = json!(tid);
+            let resolved_route = match thread.as_deref() {
+                Some(raw) => Some(RouteId::parse(raw)?),
+                None => {
+                    let p = resolve_task_path(&cfg.paths(), &slug);
+                    parse_task_file(&p).ok().and_then(|d| d.route_id())
+                }
+            };
+            if let Some(r) = &resolved_route {
+                payload["route_id"] = Value::String(r.canonical());
+                let tv = r.to_thread_json();
+                if !tv.is_null() {
+                    payload["thread_id"] = tv;
+                }
             }
             let eid = db.enqueue_event(
                 "cli",
@@ -1003,7 +1027,8 @@ fn main() -> Result<()> {
                 "event_id": eid,
                 "task_slug": slug,
                 "model": model.unwrap_or_else(|| "from-task".into()),
-                "thread_id": resolved_thread,
+                "thread_id": resolved_route.as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
+                "route_id": resolved_route.as_ref().map(|r| r.canonical()),
             }))?;
         }
 
@@ -1043,8 +1068,16 @@ fn main() -> Result<()> {
                 "force_new": new,
                 "model": model_str,
             });
-            if let Some(tid) = thread {
-                payload["thread_id"] = json!(tid);
+            let parsed_route = match thread.as_deref() {
+                Some(raw) => Some(RouteId::parse(raw)?),
+                None => None,
+            };
+            if let Some(r) = &parsed_route {
+                payload["route_id"] = Value::String(r.canonical());
+                let tv = r.to_thread_json();
+                if !tv.is_null() {
+                    payload["thread_id"] = tv;
+                }
             }
             if !resolved_files.is_empty() {
                 payload["files"] = json!(resolved_files);
@@ -1065,7 +1098,8 @@ fn main() -> Result<()> {
                 "last_conv_id": last_conv_id,
                 "force_new": new,
                 "model": model_str,
-                "thread_id": thread,
+                "thread_id": parsed_route.as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
+                "route_id": parsed_route.as_ref().map(|r| r.canonical()),
                 "files": resolved_files,
             }))?;
         }
@@ -1074,11 +1108,11 @@ fn main() -> Result<()> {
             init_state(&cfg, &db)?;
             match sub {
                 ThreadCmd::List { json: as_json } => {
-                    let rows = db.list_telegram_threads()?;
+                    let rows = db.list_chat_routes(None)?;
                     if as_json {
                         print_json(&rows)?;
                     } else if rows.is_empty() {
-                        println!("No bound Telegram threads.");
+                        println!("No bound chat routes.");
                     } else {
                         for th in rows {
                             let target = if th.kind == "repo" && !th.repo_name.is_empty() {
@@ -1101,7 +1135,7 @@ fn main() -> Result<()> {
                             } else {
                                 "-".into()
                             };
-                            println!("#{:<6} [{}] {} -> {}", th.thread_id, th.kind, th.title, target);
+                            println!("{:<24} [{}] {} -> {}", th.route_id, th.kind, th.title, target);
                         }
                     }
                 }
@@ -1174,6 +1208,7 @@ fn main() -> Result<()> {
                     title,
                     model,
                 } => {
+                    let route = RouteId::parse(&thread_id)?;
                     let saved = if let Some(ts) = topic.as_deref() {
                         let t = title.unwrap_or_else(|| ts.to_string());
                         let slug = ensure_topic_exists(
@@ -1183,8 +1218,9 @@ fn main() -> Result<()> {
                             &t,
                             cfg.max_topic_lines,
                         )?;
-                        db.upsert_telegram_thread(
-                            thread_id,
+                        db.upsert_chat_route(
+                            &route,
+                            "",
                             &t,
                             "topic",
                             "",
@@ -1196,8 +1232,9 @@ fn main() -> Result<()> {
                     } else if let Some(raw) = target.as_deref() {
                         if let Some((cname, pid, cid)) = db.resolve_repo_target(raw)? {
                             let t = title.unwrap_or_else(|| cname.clone());
-                            db.upsert_telegram_thread(
-                                thread_id,
+                            db.upsert_chat_route(
+                                &route,
+                                "",
                                 &t,
                                 "repo",
                                 &cname,
@@ -1215,8 +1252,9 @@ fn main() -> Result<()> {
                                 &t,
                                 cfg.max_topic_lines,
                             )?;
-                            db.upsert_telegram_thread(
-                                thread_id,
+                            db.upsert_chat_route(
+                                &route,
+                                "",
                                 &t,
                                 "topic",
                                 "",
@@ -1232,15 +1270,17 @@ fn main() -> Result<()> {
                     print_json(&saved)?;
                 }
                 ThreadCmd::Unbind { thread_id } => {
-                    let removed = db.delete_telegram_thread(thread_id)?;
-                    print_json(&json!({"thread_id": thread_id, "unbound": removed}))?;
+                    let route = RouteId::parse(&thread_id)?;
+                    let removed = db.delete_chat_route(&route)?;
+                    print_json(&json!({"route_id": route.canonical(), "thread_id": route.to_thread_json(), "unbound": removed}))?;
                 }
                 ThreadCmd::Reset { thread_id } => {
                     match thread_id {
-                        Some(tid) => {
-                            let cleared = db.clear_telegram_thread_conversation(tid)?;
+                        Some(raw) => {
+                            let route = RouteId::parse(&raw)?;
+                            let cleared = db.clear_chat_route_conversation(&route)?;
                             print_json(&json!({
-                                "scope": format!("thread:{tid}"),
+                                "scope": format!("route:{}", route.canonical()),
                                 "session_cleared": cleared,
                             }))?;
                         }
@@ -1272,19 +1312,26 @@ fn main() -> Result<()> {
             } else {
                 summary
             };
-            let resolved_thread = thread.or_else(|| {
-                let p = resolve_task_path(&cfg.paths(), &slug);
-                parse_task_file(&p).ok().and_then(|d| d.thread_id())
-            });
+            let resolved_route = match thread.as_deref() {
+                Some(raw) => Some(RouteId::parse(raw)?),
+                None => {
+                    let p = resolve_task_path(&cfg.paths(), &slug);
+                    parse_task_file(&p).ok().and_then(|d| d.route_id())
+                }
+            };
             let mut payload = json!({
                 "task_slug": slug,
                 "worker_status": status,
                 "text": text,
             });
-            if let Some(tid) = resolved_thread {
-                payload["thread_id"] = json!(tid);
+            if let Some(r) = &resolved_route {
+                payload["route_id"] = Value::String(r.canonical());
+                let tv = r.to_thread_json();
+                if !tv.is_null() {
+                    payload["thread_id"] = tv;
+                }
                 if detach {
-                    let _ = db.clear_telegram_thread_active_task(tid);
+                    let _ = db.clear_chat_route_active_task(r);
                 }
             }
             if let Some(q) = &question {
@@ -1312,7 +1359,8 @@ fn main() -> Result<()> {
                 "deduplicated": eid.is_none(),
                 "task_slug": slug,
                 "status": status,
-                "thread_id": resolved_thread,
+                "thread_id": resolved_route.as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
+                "route_id": resolved_route.as_ref().map(|r| r.canonical()),
                 "detached": detach,
             }))?;
         }
@@ -1351,7 +1399,11 @@ fn main() -> Result<()> {
                     body,
                 } => {
                     let mt = model.unwrap_or_else(|| cfg.model_for_complexity(&complexity));
-                    let doc = create_task(
+                    let parsed_route = match thread.as_deref() {
+                        Some(raw) => Some(RouteId::parse(raw)?),
+                        None => None,
+                    };
+                    let doc = create_task_with_route(
                         &cfg.paths(),
                         &CreateTaskOpts {
                             title: &title,
@@ -1359,11 +1411,12 @@ fn main() -> Result<()> {
                             slug: slug.as_deref(),
                             complexity: &complexity,
                             model_tier: &mt,
-                            thread_id: thread,
+                            thread_id: parsed_route.as_ref().and_then(|r| r.telegram_thread_id()),
                             waiting_on: &waiting_on,
                             next_check: &next_check,
                             verification_steps: check,
                         },
+                        parsed_route.as_ref(),
                     )?;
                     print_json(&json!({
                         "slug": doc.slug,
@@ -1371,7 +1424,8 @@ fn main() -> Result<()> {
                         "status": doc.status(),
                         "complexity": doc.complexity(),
                         "model_tier": mt,
-                        "thread_id": doc.thread_id(),
+                        "thread_id": doc.route_id().as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
+                        "route_id": doc.route_id().as_ref().map(|r| r.canonical()),
                     }))?;
                 }
                 TaskCmd::Update {
@@ -2101,8 +2155,13 @@ fn main() -> Result<()> {
                 ("cli", None)
             };
             let mut pl = json!({"reason": reason, "manual": manual});
-            if let Some(tid) = thread {
-                pl["thread_id"] = json!(tid);
+            if let Some(raw) = thread.as_deref() {
+                let r = RouteId::parse(raw)?;
+                pl["route_id"] = Value::String(r.canonical());
+                let tv = r.to_thread_json();
+                if !tv.is_null() {
+                    pl["thread_id"] = tv;
+                }
             }
             let eid = db.enqueue_event(src, "review_trigger", &pl, ext.as_deref(), None, None, 2)?;
             print_json(&json!({"event_id": eid, "deduplicated": eid.is_none()}))?;

@@ -408,6 +408,22 @@ impl TaskDoc {
         }
     }
 
+    pub fn route_id(&self) -> Option<crate::route::RouteId> {
+        if let Some(raw) = self.meta.get("route_id").and_then(|v| v.as_str()) {
+            if let Some(r) = crate::route::RouteId::parse_opt(raw) {
+                return Some(r);
+            }
+        }
+        match self.meta.get("thread_id") {
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .filter(|&id| id > 0)
+                .map(|id| crate::route::RouteId::telegram(Some(id))),
+            Some(Value::String(s)) => crate::route::RouteId::parse_opt(s),
+            _ => None,
+        }
+    }
+
     pub fn artifacts(&self) -> Vec<String> {
         self.meta
             .get("artifacts")
@@ -600,6 +616,18 @@ pub struct CreateTaskOpts<'a> {
 }
 
 pub fn create_task(paths: &BaldricPaths, opts: &CreateTaskOpts<'_>) -> Result<TaskDoc> {
+    let route = opts
+        .thread_id
+        .filter(|&id| id > 0)
+        .map(|id| crate::route::RouteId::telegram(Some(id)));
+    create_task_with_route(paths, opts, route.as_ref())
+}
+
+pub fn create_task_with_route(
+    paths: &BaldricPaths,
+    opts: &CreateTaskOpts<'_>,
+    route: Option<&crate::route::RouteId>,
+) -> Result<TaskDoc> {
     if !VALID_COMPLEXITIES.contains(&opts.complexity) {
         bail!("Invalid complexity '{}'", opts.complexity);
     }
@@ -646,7 +674,12 @@ pub fn create_task(paths: &BaldricPaths, opts: &CreateTaskOpts<'_>) -> Result<Ta
     meta.insert("complexity".into(), Value::String(opts.complexity.to_string()));
     meta.insert("model_tier".into(), Value::String(opts.model_tier.to_string()));
     meta.insert("conversation_id".into(), Value::String(String::new()));
-    if let Some(tid) = opts.thread_id {
+    if let Some(r) = route {
+        let tv = r.to_thread_json();
+        if !tv.is_null() {
+            meta.insert("thread_id".into(), tv);
+        }
+    } else if let Some(tid) = opts.thread_id {
         meta.insert("thread_id".into(), Value::Number(tid.into()));
     }
     meta.insert("waiting_on".into(), Value::String(opts.waiting_on.to_string()));

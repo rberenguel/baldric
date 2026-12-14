@@ -271,6 +271,27 @@ CREATE TABLE IF NOT EXISTS reminders_sync (
 
 CREATE INDEX IF NOT EXISTS idx_reminders_sync_ext_id
     ON reminders_sync(reminder_ext_id);
+
+CREATE TABLE IF NOT EXISTS chat_routes (
+    route_id TEXT PRIMARY KEY,
+    surface TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'general',
+    repo_name TEXT NOT NULL DEFAULT '',
+    topic_slug TEXT NOT NULL DEFAULT '',
+    active_task_slug TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT '',
+    model_override TEXT NOT NULL DEFAULT '',
+    last_message_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_routes_surface_parent
+    ON chat_routes(surface, parent_id);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,6 +479,25 @@ pub struct TelegramThread {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRoute {
+    pub route_id: String,
+    pub surface: String,
+    pub channel_id: String,
+    pub parent_id: String,
+    pub title: String,
+    pub kind: String,
+    pub repo_name: String,
+    pub topic_slug: String,
+    pub active_task_slug: String,
+    pub project_id: String,
+    pub conversation_id: String,
+    pub model_override: String,
+    pub last_message_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunTokenUsage {
     pub run_id: String,
     pub conversation_id: String,
@@ -574,6 +614,19 @@ impl BaldricDB {
                 [],
             )?;
         }
+        // Idempotent backfill from legacy telegram_threads into surface-agnostic chat_routes
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_routes(
+                route_id, surface, channel_id, parent_id, title, kind,
+                repo_name, topic_slug, active_task_slug, project_id,
+                conversation_id, model_override, last_message_id, created_at, updated_at
+             )
+             SELECT 'tg:' || CAST(thread_id AS TEXT), 'telegram', CAST(thread_id AS TEXT), '',
+                    title, kind, repo_name, topic_slug, active_task_slug, project_id,
+                    conversation_id, model_override, '', created_at, updated_at
+             FROM telegram_threads",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1084,13 +1137,34 @@ impl BaldricDB {
         dedup_key: Option<&str>,
         meta: Option<&Value>,
     ) -> Result<Option<i64>> {
+        let inferred_channel = meta
+            .and_then(crate::route::extract_route_from_value)
+            .map(|r| r.surface().as_str())
+            .unwrap_or("telegram");
+        self.enqueue_outbox_on_channel(inferred_channel, text, kind, task_slug, dedup_key, meta)
+    }
+
+    pub fn enqueue_outbox_on_channel(
+        &self,
+        channel: &str,
+        text: &str,
+        kind: &str,
+        task_slug: Option<&str>,
+        dedup_key: Option<&str>,
+        meta: Option<&Value>,
+    ) -> Result<Option<i64>> {
         let conn = self.connect()?;
         let now = utc_now_iso();
+        let ch = if channel.trim().is_empty() {
+            "telegram"
+        } else {
+            channel.trim()
+        };
         let meta_json = serde_json::to_string(meta.unwrap_or(&serde_json::json!({})))?;
         let res = conn.execute(
             "INSERT INTO outbox(channel, kind, task_slug, text, dedup_key, meta_json, status, created_at)
-             VALUES ('telegram', ?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-            params![kind, task_slug, text, dedup_key, meta_json, now],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
+            params![ch, kind, task_slug, text, dedup_key, meta_json, now],
         );
         match res {
             Ok(_) => Ok(Some(conn.last_insert_rowid())),
@@ -2533,7 +2607,296 @@ impl BaldricDB {
         Ok(doomed.len())
     }
 
-    // --- Telegram Threads (Threaded Mode / Repo & Task Bindings) ---
+    // --- Surface-Agnostic Chat Routes (Telegram & Discord Spaces/Threads) ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_chat_route(
+        &self,
+        route: &crate::route::RouteId,
+        parent_id: &str,
+        title: &str,
+        kind: &str,
+        repo_name: &str,
+        topic_slug: &str,
+        project_id: &str,
+        conversation_id: &str,
+        model_override: &str,
+    ) -> Result<ChatRoute> {
+        let now = utc_now_iso();
+        let route_id = route.canonical();
+        let surface = route.surface().as_str();
+        let channel_id = route.channel_id();
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO chat_routes(
+                route_id, surface, channel_id, parent_id, title, kind,
+                repo_name, topic_slug, project_id, conversation_id, model_override,
+                created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(route_id) DO UPDATE SET
+                 parent_id = CASE WHEN excluded.parent_id != '' THEN excluded.parent_id ELSE chat_routes.parent_id END,
+                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chat_routes.title END,
+                 kind = excluded.kind,
+                 repo_name = excluded.repo_name,
+                 topic_slug = excluded.topic_slug,
+                 project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE chat_routes.project_id END,
+                 conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE chat_routes.conversation_id END,
+                 model_override = CASE WHEN excluded.model_override != '' THEN excluded.model_override ELSE chat_routes.model_override END,
+                 updated_at = excluded.updated_at",
+            params![
+                route_id,
+                surface,
+                channel_id,
+                parent_id,
+                title,
+                kind,
+                repo_name,
+                topic_slug,
+                project_id,
+                conversation_id,
+                model_override,
+                now,
+                now
+            ],
+        )?;
+        // Mirror Telegram forum threads into legacy telegram_threads for backward compatibility
+        if let Some(tid) = route.telegram_thread_id() {
+            let _ = conn.execute(
+                "INSERT INTO telegram_threads(thread_id, title, kind, repo_name, topic_slug, project_id, conversation_id, model_override, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(thread_id) DO UPDATE SET
+                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE telegram_threads.title END,
+                     kind = excluded.kind,
+                     repo_name = excluded.repo_name,
+                     topic_slug = excluded.topic_slug,
+                     project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE telegram_threads.project_id END,
+                     conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE telegram_threads.conversation_id END,
+                     model_override = CASE WHEN excluded.model_override != '' THEN excluded.model_override ELSE telegram_threads.model_override END,
+                     updated_at = excluded.updated_at",
+                params![tid, title, kind, repo_name, topic_slug, project_id, conversation_id, model_override, now, now],
+            );
+        }
+        Ok(self.get_chat_route(&route_id)?.unwrap())
+    }
+
+    pub fn get_chat_route(&self, route_id: &str) -> Result<Option<ChatRoute>> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT route_id, surface, channel_id, parent_id, title, kind, repo_name, topic_slug,
+                        active_task_slug, project_id, conversation_id, model_override, last_message_id,
+                        created_at, updated_at
+                 FROM chat_routes WHERE route_id = ?1",
+                params![route_id],
+                row_to_chat_route,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Resolve effective route for an incoming message:
+    /// 1) Direct route entry in `chat_routes` (if present and bound or has active_task_slug).
+    /// 2) If missing (or unbound `general`), inherit `kind`/`topic_slug`/`repo_name`/`project_id`/`model_override`
+    ///    from `parent_route` (e.g. Discord Forum/Text channel -> child Thread).
+    pub fn resolve_effective_chat_route(
+        &self,
+        route: &crate::route::RouteId,
+        parent_route: Option<&crate::route::RouteId>,
+        thread_title: Option<&str>,
+    ) -> Result<Option<ChatRoute>> {
+        let direct = self.get_chat_route(&route.canonical())?;
+        let parent = match parent_route {
+            Some(pr) => self.get_chat_route(&pr.canonical())?,
+            None => None,
+        };
+        match (direct, parent) {
+            (Some(mut d), Some(p)) if d.kind == "general" && p.kind != "general" => {
+                // Inherit parent Space binding while preserving thread's own active_task_slug/title/conversation_id
+                d.parent_id = p.channel_id.clone();
+                d.kind = p.kind;
+                d.repo_name = p.repo_name;
+                d.topic_slug = p.topic_slug;
+                if d.project_id.is_empty() {
+                    d.project_id = p.project_id;
+                }
+                if d.model_override.is_empty() {
+                    d.model_override = p.model_override;
+                }
+                if d.title.is_empty() {
+                    if let Some(t) = thread_title.filter(|s| !s.trim().is_empty()) {
+                        d.title = t.trim().to_string();
+                    }
+                }
+                Ok(Some(d))
+            }
+            (Some(mut d), _) => {
+                if d.title.is_empty() {
+                    if let Some(t) = thread_title.filter(|s| !s.trim().is_empty()) {
+                        d.title = t.trim().to_string();
+                    }
+                }
+                Ok(Some(d))
+            }
+            (None, Some(p)) if p.kind != "general" => {
+                // Materialize child route inheriting from bound parent Space
+                let title = thread_title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&p.title);
+                let created = self.upsert_chat_route(
+                    route,
+                    &p.channel_id,
+                    title,
+                    &p.kind,
+                    &p.repo_name,
+                    &p.topic_slug,
+                    &p.project_id,
+                    "",
+                    &p.model_override,
+                )?;
+                Ok(Some(created))
+            }
+            (None, _) => Ok(None),
+        }
+    }
+
+    pub fn list_chat_routes(&self, surface: Option<&str>) -> Result<Vec<ChatRoute>> {
+        let conn = self.connect()?;
+        let mut out = Vec::new();
+        if let Some(surf) = surface {
+            let mut stmt = conn.prepare(
+                "SELECT route_id, surface, channel_id, parent_id, title, kind, repo_name, topic_slug,
+                        active_task_slug, project_id, conversation_id, model_override, last_message_id,
+                        created_at, updated_at
+                 FROM chat_routes WHERE surface = ?1 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![surf], row_to_chat_route)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT route_id, surface, channel_id, parent_id, title, kind, repo_name, topic_slug,
+                        active_task_slug, project_id, conversation_id, model_override, last_message_id,
+                        created_at, updated_at
+                 FROM chat_routes ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_chat_route)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_chat_route(&self, route: &crate::route::RouteId) -> Result<bool> {
+        let conn = self.connect()?;
+        let n = conn.execute(
+            "DELETE FROM chat_routes WHERE route_id = ?1",
+            params![route.canonical()],
+        )?;
+        if let Some(tid) = route.telegram_thread_id() {
+            let _ = conn.execute(
+                "DELETE FROM telegram_threads WHERE thread_id = ?1",
+                params![tid],
+            );
+        }
+        Ok(n > 0)
+    }
+
+    pub fn set_chat_route_active_task(
+        &self,
+        route: &crate::route::RouteId,
+        task_slug: &str,
+    ) -> Result<()> {
+        let now = utc_now_iso();
+        let route_id = route.canonical();
+        let surface = route.surface().as_str();
+        let channel_id = route.channel_id();
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO chat_routes(
+                route_id, surface, channel_id, parent_id, title, kind,
+                repo_name, topic_slug, active_task_slug, project_id,
+                conversation_id, model_override, last_message_id, created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, '', '', 'general', '', '', ?4, '', '', '', '', ?5, ?6)
+             ON CONFLICT(route_id) DO UPDATE SET
+                 active_task_slug = excluded.active_task_slug,
+                 updated_at = excluded.updated_at",
+            params![route_id, surface, channel_id, task_slug, now, now],
+        )?;
+        if let Some(tid) = route.telegram_thread_id() {
+            let _ = self.set_telegram_thread_active_task(tid, task_slug);
+        }
+        Ok(())
+    }
+
+    pub fn clear_chat_route_active_task(&self, route: &crate::route::RouteId) -> Result<bool> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        let n = conn.execute(
+            "UPDATE chat_routes SET active_task_slug = '', updated_at = ?1 WHERE route_id = ?2 AND active_task_slug != ''",
+            params![now, route.canonical()],
+        )?;
+        if let Some(tid) = route.telegram_thread_id() {
+            let _ = self.clear_telegram_thread_active_task(tid);
+        }
+        Ok(n > 0)
+    }
+
+    pub fn clear_chat_route_conversation(&self, route: &crate::route::RouteId) -> Result<bool> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        let n = conn.execute(
+            "UPDATE chat_routes SET conversation_id = '', updated_at = ?1 WHERE route_id = ?2",
+            params![now, route.canonical()],
+        )?;
+        if let Some(tid) = route.telegram_thread_id() {
+            let _ = self.clear_telegram_thread_conversation(tid);
+        }
+        Ok(n > 0)
+    }
+
+    pub fn update_chat_route_title(
+        &self,
+        route: &crate::route::RouteId,
+        title: &str,
+    ) -> Result<bool> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        let n = conn.execute(
+            "UPDATE chat_routes SET title = ?1, updated_at = ?2 WHERE route_id = ?3",
+            params![title, now, route.canonical()],
+        )?;
+        if let Some(tid) = route.telegram_thread_id() {
+            let _ = conn.execute(
+                "UPDATE telegram_threads SET title = ?1, updated_at = ?2 WHERE thread_id = ?3",
+                params![title, now, tid],
+            );
+        }
+        Ok(n > 0)
+    }
+
+    pub fn update_chat_route_last_message_id(
+        &self,
+        route: &crate::route::RouteId,
+        last_message_id: &str,
+    ) -> Result<()> {
+        if last_message_id.trim().is_empty() {
+            return Ok(());
+        }
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE chat_routes SET last_message_id = ?1, updated_at = ?2 WHERE route_id = ?3",
+            params![last_message_id.trim(), now, route.canonical()],
+        )?;
+        Ok(())
+    }
+
+    // --- Telegram Threads (Legacy Wrapper — Mirrored to chat_routes) ---
 
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_telegram_thread(
@@ -2547,21 +2910,17 @@ impl BaldricDB {
         conversation_id: &str,
         model_override: &str,
     ) -> Result<TelegramThread> {
-        let now = utc_now_iso();
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO telegram_threads(thread_id, title, kind, repo_name, topic_slug, project_id, conversation_id, model_override, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(thread_id) DO UPDATE SET
-                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE telegram_threads.title END,
-                 kind = excluded.kind,
-                 repo_name = excluded.repo_name,
-                 topic_slug = excluded.topic_slug,
-                 project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE telegram_threads.project_id END,
-                 conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE telegram_threads.conversation_id END,
-                 model_override = CASE WHEN excluded.model_override != '' THEN excluded.model_override ELSE telegram_threads.model_override END,
-                 updated_at = excluded.updated_at",
-            params![thread_id, title, kind, repo_name, topic_slug, project_id, conversation_id, model_override, now, now],
+        let route = crate::route::RouteId::telegram(Some(thread_id));
+        let _ = self.upsert_chat_route(
+            &route,
+            "",
+            title,
+            kind,
+            repo_name,
+            topic_slug,
+            project_id,
+            conversation_id,
+            model_override,
         )?;
         Ok(self.get_telegram_thread(thread_id)?.unwrap())
     }
@@ -2964,6 +3323,26 @@ fn row_to_telegram_thread(r: &Row<'_>) -> rusqlite::Result<TelegramThread> {
         model_override: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
+    })
+}
+
+fn row_to_chat_route(r: &Row<'_>) -> rusqlite::Result<ChatRoute> {
+    Ok(ChatRoute {
+        route_id: r.get(0)?,
+        surface: r.get(1)?,
+        channel_id: r.get(2)?,
+        parent_id: r.get(3)?,
+        title: r.get(4)?,
+        kind: r.get(5)?,
+        repo_name: r.get(6)?,
+        topic_slug: r.get(7)?,
+        active_task_slug: r.get(8)?,
+        project_id: r.get(9)?,
+        conversation_id: r.get(10)?,
+        model_override: r.get(11)?,
+        last_message_id: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
     })
 }
 

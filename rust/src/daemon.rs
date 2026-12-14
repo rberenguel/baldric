@@ -20,9 +20,9 @@ use crate::ingest::run_deterministic_ingest;
 use crate::ledger::{format_ledger_telegram, ledger_maintenance, parse_duration, render_ledger_markdown};
 use crate::locks::is_locked;
 use crate::memory::{
-    append_reported, audit_memory_health, create_task, ensure_topic_exists, init_state, list_tasks,
-    parse_task_file, resolve_task_path, scan_dream_deltas, slugify, update_task, CreateTaskOpts,
-    UpdateTaskOpts,
+    append_reported, audit_memory_health, create_task_with_route, ensure_topic_exists, init_state,
+    list_tasks, parse_task_file, resolve_task_path, scan_dream_deltas, slugify, update_task,
+    CreateTaskOpts, UpdateTaskOpts,
 };
 use crate::projects::{
     extract_latest_assistant_reply, extract_token_usage, format_projects_telegram,
@@ -35,6 +35,9 @@ use crate::prompts::{
     build_worker_prompt,
 };
 use crate::reminders::{flush_reminder_completions, sync_apple_reminders};
+use crate::route::{
+    extract_route_from_value, ChatSurface, InboundAction, InboundMessage, RouteId,
+};
 use crate::telegram::{approval_inline_keyboard, TelegramClient, TelegramTransport};
 use crate::usage::{
     format_usage_one_liner, format_usage_telegram, record_run_usage, render_usage_html,
@@ -433,6 +436,30 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         }
     }
 
+    fn enqueue_outbox_for_route(
+        &self,
+        route: &RouteId,
+        text: &str,
+        kind: &str,
+        task_slug: Option<&str>,
+        dedup_key: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let mut meta = serde_json::Map::new();
+        meta.insert("route_id".into(), Value::String(route.canonical()));
+        let tv = route.to_thread_json();
+        if !tv.is_null() {
+            meta.insert("thread_id".into(), tv);
+        }
+        self.db.enqueue_outbox_on_channel(
+            route.surface().as_str(),
+            text,
+            kind,
+            task_slug,
+            dedup_key,
+            Some(&Value::Object(meta)),
+        )
+    }
+
     fn enqueue_outbox_in_thread(
         &self,
         text: &str,
@@ -441,9 +468,13 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         dedup_key: Option<&str>,
         thread_id: Option<i64>,
     ) -> Result<Option<i64>> {
-        let meta = thread_id.map(|tid| json!({"thread_id": tid}));
-        self.db
-            .enqueue_outbox(text, kind, task_slug, dedup_key, meta.as_ref())
+        self.enqueue_outbox_for_route(
+            &RouteId::telegram(thread_id),
+            text,
+            kind,
+            task_slug,
+            dedup_key,
+        )
     }
 
     // --- Step 1: Telegram Intake + Tier-0 Commands ---
@@ -493,7 +524,25 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             if text.is_empty() && attachments.is_empty() {
                 continue;
             }
-            ingested += self.handle_telegram_message(uid, text, &attachments, msg)?;
+            let thread_id = msg.get("message_thread_id").and_then(|v| v.as_i64());
+            let inbound = InboundMessage {
+                surface: ChatSurface::Telegram,
+                external_id: format!("tg:{uid}"),
+                cmd_dedup: format!("cmd:{uid}"),
+                route: RouteId::telegram(thread_id),
+                parent_route: None,
+                thread_name: None,
+                message_id: msg.get("message_id").map(|v| {
+                    v.as_i64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| v.to_string())
+                }),
+                text: text.to_string(),
+                attachments,
+                forwarded_from: extract_forward_origin(msg),
+                timestamp: msg.get("date").cloned(),
+            };
+            ingested += self.handle_inbound_message(inbound)?;
         }
 
         if max_uid >= offset {
@@ -556,49 +605,60 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 
         if let Some((action, raw_ref)) = data.split_once(':') {
             if matches!(action, "approve" | "reject" | "approve_ob" | "reject_ob") {
-                let approved = matches!(action, "approve" | "approve_ob");
-                let slug = if matches!(action, "approve_ob" | "reject_ob") {
-                    let ob_id = raw_ref.trim().parse::<i64>().ok();
-                    let resolved = ob_id
-                        .and_then(|id| self.db.get_outbox_item(id).ok().flatten())
-                        .and_then(|ob| ob.task_slug);
-                    match resolved {
-                        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-                        _ => {
-                            self.telegram
-                                .answer_callback_query(cb_id, "Approval item not found");
-                            return Ok(0);
-                        }
-                    }
-                } else {
-                    raw_ref.trim().to_string()
-                };
-                self.telegram.answer_callback_query(
-                    cb_id,
-                    &format!("{} {slug}", if approved { "Approved" } else { "Rejected" }),
-                );
-                return self.enqueue_approval(
-                    &format!("tg_cb:{update_id}"),
-                    &slug,
-                    approved,
-                    "",
-                    thread_id,
-                );
+                let (count, ack_text) = self.handle_inbound_action(InboundAction {
+                    surface: ChatSurface::Telegram,
+                    external_id: format!("tg_cb:{update_id}"),
+                    route: RouteId::telegram(thread_id),
+                    action: action.to_string(),
+                    target_ref: raw_ref.trim().to_string(),
+                })?;
+                self.telegram.answer_callback_query(cb_id, &ack_text);
+                return Ok(count);
             }
         }
         Ok(0)
     }
 
-    fn handle_telegram_message(
-        &mut self,
-        update_id: i64,
-        text: &str,
-        attachments: &[String],
-        raw_msg: &Value,
-    ) -> Result<usize> {
+    pub fn handle_inbound_action(&mut self, act: InboundAction) -> Result<(usize, String)> {
+        let approved = matches!(act.action.as_str(), "approve" | "approve_ob");
+        let slug = if matches!(act.action.as_str(), "approve_ob" | "reject_ob") {
+            let ob_id = act.target_ref.trim().parse::<i64>().ok();
+            let resolved = ob_id
+                .and_then(|id| self.db.get_outbox_item(id).ok().flatten())
+                .and_then(|ob| ob.task_slug);
+            match resolved {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => return Ok((0, "Approval item not found".to_string())),
+            }
+        } else {
+            act.target_ref.trim().to_string()
+        };
+        let ack = format!("{} {slug}", if approved { "Approved" } else { "Rejected" });
+        let count = self.enqueue_approval(
+            &act.external_id,
+            &slug,
+            approved,
+            "",
+            Some(&act.route),
+            act.surface.display_name(),
+        )?;
+        Ok((count, ack))
+    }
+
+    pub fn handle_inbound_message(&mut self, msg: InboundMessage) -> Result<usize> {
+        let text = msg.text.as_str();
+        let attachments = msg.attachments.as_slice();
         let lower = text.to_lowercase();
-        let cmd_dedup = format!("cmd:{update_id}");
-        let thread_id = raw_msg.get("message_thread_id").and_then(|v| v.as_i64());
+        let cmd_dedup = msg.cmd_dedup.as_str();
+        let route = &msg.route;
+        let thread_id = route.telegram_thread_id();
+        let surface_name = msg.surface.display_name();
+        let source_str = msg.surface.as_str();
+
+        if let Some(mid) = msg.message_id.as_deref() {
+            let _ = self.db.update_chat_route_last_message_id(route, mid);
+        }
+
         let first_tok = text.split_whitespace().next().unwrap_or("");
         let cmd_word = first_tok
             .split('@')
@@ -611,29 +671,29 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             let brief = fs::read_to_string(self.cfg.paths().brief_file())
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| "No brief yet.".into());
-            self.enqueue_outbox_in_thread(&brief, "digest", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &brief, "digest", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
         if !has_args && cmd_word == "/tasks" {
             let s = self.format_tasks_summary()?;
-            self.enqueue_outbox_in_thread(&s, "message", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &s, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
         if !has_args && cmd_word == "/status" {
             let s = self.format_status_summary()?;
-            self.enqueue_outbox_in_thread(&s, "message", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &s, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
         if !has_args && cmd_word == "/threads" {
-            let threads = self.db.list_telegram_threads()?;
-            let reply = if threads.is_empty() {
-                "No bound threads yet.\nCreate one with `/thread <repo|topic>` or bind an existing thread with `/bind <repo|topic>`.".into()
+            let routes = self.db.list_chat_routes(None)?;
+            let reply = if routes.is_empty() {
+                "No bound threads/spaces yet.\nCreate one with `/thread <repo|topic>` (Telegram) or bind any channel/thread with `/bind <repo|topic>`.".into()
             } else {
-                let mut lines = vec!["**Bound Telegram Threads**".to_string()];
-                for th in threads {
+                let mut lines = vec!["**Bound Chat Routes**".to_string()];
+                for th in routes {
                     let mut target = if th.kind == "repo" && !th.repo_name.is_empty() {
                         let cid_short: String = th.conversation_id.chars().take(8).collect();
                         if cid_short.is_empty() {
@@ -650,13 +710,15 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                         target.push_str(&format!(" | patched worker `{}`", th.active_task_slug));
                     }
                     lines.push(format!(
-                        "- **{}** (`#{}`) → {}",
-                        th.title, th.thread_id, target
+                        "- **{}** (`{}`) → {}",
+                        if th.title.is_empty() { &th.route_id } else { &th.title },
+                        th.route_id,
+                        target
                     ));
                 }
                 lines.join("\n")
             };
-            self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &reply, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
@@ -676,24 +738,27 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                             "file_path".into(),
                             Value::String(html_path.to_string_lossy().to_string()),
                         );
-                        if let Some(tid) = thread_id {
-                            meta.insert("thread_id".into(), json!(tid));
+                        meta.insert("route_id".into(), Value::String(route.canonical()));
+                        let tv = route.to_thread_json();
+                        if !tv.is_null() {
+                            meta.insert("thread_id".into(), tv);
                         }
-                        self.db.enqueue_outbox(
+                        self.db.enqueue_outbox_on_channel(
+                            source_str,
                             &cap,
                             "message",
                             None,
-                            Some(&cmd_dedup),
+                            Some(cmd_dedup),
                             Some(&Value::Object(meta)),
                         )?;
                     }
                     Err(e) => {
-                        self.enqueue_outbox_in_thread(
+                        self.enqueue_outbox_for_route(
+                            route,
                             &format!("Failed to generate usage HTML report: {e}"),
                             "message",
                             None,
-                            Some(&cmd_dedup),
-                            thread_id,
+                            Some(cmd_dedup),
                         )?;
                     }
                 }
@@ -706,7 +771,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 };
                 let summary = summarize_usage(&self.db, days, label)?;
                 let txt = format_usage_telegram(&summary);
-                self.enqueue_outbox_in_thread(&txt, "message", None, Some(&cmd_dedup), thread_id)?;
+                self.enqueue_outbox_for_route(route, &txt, "message", None, Some(cmd_dedup))?;
             }
             return Ok(0);
         }
@@ -723,9 +788,9 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 - `/snooze <L-001> <2h|1d|3d> [reason]` — snooze item (0 tokens)\n\
 - `/p0 <L-001>` .. `/p3 <L-001>` — reprioritize item (0 tokens)\n\
 - `/projects` — active ~/code projects & Antigravity threads (0 tokens)\n\
-- `/threads` — list bound Telegram threads (0 tokens)\n\
+- `/threads` — list bound Telegram/Discord routes (0 tokens)\n\
 - `/thread <repo|topic:slug|name>` — create a Telegram thread (binds repo if tracked, else binds memory topic)\n\
-- `/bind <repo|topic:slug|name>` / `/unbind` — bind or unbind current thread (0 tokens)\n\
+- `/bind <repo|topic:slug|name>` / `/unbind` — bind or unbind current channel/thread (0 tokens)\n\
 - `/reset` (or `/new`) — start a fresh conversation context for this thread (0 tokens)\n\
 - `/repo <name> [--new] <ask>` — send an instruction to another repo's workspace\n\
 - `/tasks` — active tasks (0 tokens)\n\
@@ -735,15 +800,15 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 - `/medium <ask>` (or `/neon <ask>`) — dispatch directly to Neon Medium worker\n\
 - `/high <ask>` — dispatch directly to Neon High worker\n\
 - `/approve <slug> [note]` / `/reject <slug> [note]` — resolve blocked task\n\
-- Repo threads auto-route to that repo; topic threads preload & consolidate into `topics/<slug>.md`; any other message → Intake (`flash`)";
-            self.enqueue_outbox_in_thread(help, "message", None, Some(&cmd_dedup), thread_id)?;
+- Repo threads auto-route to that repo; topic channels/threads preload & consolidate into `topics/<slug>.md`; any other message → Intake (`flash`)";
+            self.enqueue_outbox_for_route(route, help, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
         if !has_args && cmd_word == "/ledger" {
             ledger_maintenance(&self.cfg.paths(), &self.db, None)?;
             let txt = format_ledger_telegram(&self.db, 20)?;
-            self.enqueue_outbox_in_thread(&txt, "message", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &txt, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
@@ -769,11 +834,11 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 );
                 format_projects_telegram(&projs, &convs)
             };
-            self.enqueue_outbox_in_thread(&text_out, "message", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &text_out, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
-        if cmd_word == "/thread" && has_args {
+        if cmd_word == "/thread" && has_args && msg.surface == ChatSurface::Telegram {
             let arg = text
                 .split_once(char::is_whitespace)
                 .map(|x| x.1.trim())
@@ -855,25 +920,25 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                             } else {
                                 format!("Created thread **{title}** (`#{new_tid}`) bound to topic `topics/{topic_slug}.md`.")
                             };
-                            self.enqueue_outbox_in_thread(
+                            self.enqueue_outbox_for_route(
+                                route,
                                 &confirm,
                                 "message",
                                 None,
-                                Some(&cmd_dedup),
-                                thread_id,
+                                Some(cmd_dedup),
                             )?;
                         }
                     }
                     Err(e) => {
-                        let msg = format!(
+                        let msg_err = format!(
                             "Could not create Telegram thread `{title}`: {e}\n_(Make sure Threaded Mode is enabled in @BotFather Mini App.)_"
                         );
-                        self.enqueue_outbox_in_thread(
-                            &msg,
+                        self.enqueue_outbox_for_route(
+                            route,
+                            &msg_err,
                             "message",
                             None,
-                            Some(&cmd_dedup),
-                            thread_id,
+                            Some(cmd_dedup),
                         )?;
                     }
                 }
@@ -886,81 +951,94 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 .split_once(char::is_whitespace)
                 .map(|x| x.1.trim())
                 .unwrap_or("");
-            let reply = match thread_id {
-                None => "Run `/bind <repo|topic>` inside a Telegram thread, or use `/thread <repo|topic>` to create one.".into(),
-                Some(tid) => {
-                    let (force_topic, clean_arg) = if let Some(rest) = raw_arg.strip_prefix("topic:") {
-                        (true, rest.trim())
-                    } else {
-                        (false, raw_arg)
-                    };
-                    let repo_match = if force_topic {
-                        None
-                    } else {
-                        self.db.resolve_repo_target(clean_arg)?
-                    };
-                    match repo_match {
-                        Some((cname, pid, cid)) => {
-                            self.db.upsert_telegram_thread(
-                                tid,
-                                &cname,
-                                "repo",
-                                &cname,
-                                "",
-                                &pid,
-                                &cid,
-                                "",
-                            )?;
-                            let cid_note = if cid.is_empty() {
-                                "no prior conv yet".to_string()
-                            } else {
-                                format!("conv `{}`", &cid[..8.min(cid.len())])
-                            };
-                            format!(
-                                "Bound this thread (`#{tid}`) to repo **`{cname}`** ({cid_note}). Messages here now auto-route to `{cname}`."
-                            )
-                        }
-                        None => {
-                            let slug = ensure_topic_exists(
-                                &self.cfg.paths(),
-                                &self.db,
-                                clean_arg,
-                                clean_arg,
-                                self.cfg.max_topic_lines,
-                            )?;
-                            self.db.upsert_telegram_thread(
-                                tid,
-                                clean_arg,
-                                "topic",
-                                "",
-                                &slug,
-                                "",
-                                "",
-                                "",
-                            )?;
-                            format!(
-                                "Bound this thread (`#{tid}`) to memory topic **`topics/{slug}.md`**. Messages here preload this topic and consolidate into it during dreaming."
-                            )
-                        }
+            let reply = if route.is_telegram_general() {
+                "Run `/bind <repo|topic>` inside a Telegram thread or Discord channel/thread, or use `/thread <repo|topic>` to create one.".into()
+            } else {
+                let (force_topic, clean_arg) = if let Some(rest) = raw_arg.strip_prefix("topic:") {
+                    (true, rest.trim())
+                } else {
+                    (false, raw_arg)
+                };
+                let repo_match = if force_topic {
+                    None
+                } else {
+                    self.db.resolve_repo_target(clean_arg)?
+                };
+                let parent_id = msg
+                    .parent_route
+                    .as_ref()
+                    .map(|p| p.channel_id())
+                    .unwrap_or("");
+                match repo_match {
+                    Some((cname, pid, cid)) => {
+                        let bind_title = msg
+                            .thread_name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&cname);
+                        self.db.upsert_chat_route(
+                            route,
+                            parent_id,
+                            bind_title,
+                            "repo",
+                            &cname,
+                            "",
+                            &pid,
+                            &cid,
+                            "",
+                        )?;
+                        let cid_note = if cid.is_empty() {
+                            "no prior conv yet".to_string()
+                        } else {
+                            format!("conv `{}`", &cid[..8.min(cid.len())])
+                        };
+                        format!(
+                            "Bound `{route}` to repo **`{cname}`** ({cid_note}). Messages here now auto-route to `{cname}`."
+                        )
+                    }
+                    None => {
+                        let slug = ensure_topic_exists(
+                            &self.cfg.paths(),
+                            &self.db,
+                            clean_arg,
+                            clean_arg,
+                            self.cfg.max_topic_lines,
+                        )?;
+                        let bind_title = msg
+                            .thread_name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(clean_arg);
+                        self.db.upsert_chat_route(
+                            route,
+                            parent_id,
+                            bind_title,
+                            "topic",
+                            "",
+                            &slug,
+                            "",
+                            "",
+                            "",
+                        )?;
+                        format!(
+                            "Bound `{route}` to memory topic **`topics/{slug}.md`**. Messages here (and child threads in Discord) preload this topic and consolidate into it during dreaming."
+                        )
                     }
                 }
             };
-            self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &reply, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
         if !has_args && cmd_word == "/unbind" {
-            let reply = match thread_id {
-                None => "Run `/unbind` inside a bound Telegram thread.".into(),
-                Some(tid) => {
-                    if self.db.delete_telegram_thread(tid)? {
-                        format!("Unbound thread `#{tid}`. Messages here now go to normal Baldric Intake.")
-                    } else {
-                        format!("Thread `#{tid}` was not bound to any repo.")
-                    }
-                }
+            let reply = if route.is_telegram_general() {
+                "Run `/unbind` inside a bound thread or Discord channel.".into()
+            } else if self.db.delete_chat_route(route)? {
+                format!("Unbound `{route}`. Messages here now go to normal Baldric Intake.")
+            } else {
+                format!("Route `{route}` was not bound.")
             };
-            self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &reply, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
@@ -969,24 +1047,25 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 .split_once(char::is_whitespace)
                 .map(|x| x.1.trim().to_lowercase())
                 .unwrap_or_default();
-            let th_opt = match thread_id {
-                Some(tid) => self.db.get_telegram_thread(tid)?,
-                None => None,
+            let th_opt = if route.is_telegram_general() {
+                None
+            } else {
+                self.db.get_chat_route(&route.canonical())?
             };
             let reply = if arg == "overseer" {
                 let _ = self.db.delete_kv("overseer_session")?;
                 "Reset centralized **Baldric Overseer** session. Next message will start a fresh Overseer conversation.".into()
             } else if let Some(th) = th_opt.as_ref().filter(|t| t.kind == "repo") {
-                let _ = self.db.clear_telegram_thread_conversation(th.thread_id)?;
-                format!("Reset repo conversation for thread `#{}` (binding kept). Next message will open a fresh workspace conversation.", th.thread_id)
+                let _ = self.db.clear_chat_route_conversation(route)?;
+                format!("Reset repo conversation for `{}` (binding kept). Next message will open a fresh workspace conversation.", th.route_id)
             } else if let Some(th) = th_opt.as_ref().filter(|t| !t.active_task_slug.is_empty()) {
-                let _ = self.db.clear_telegram_thread_active_task(th.thread_id)?;
-                format!("Detached worker `{}` from thread `#{}`. Messages here now go back to the **Baldric Overseer**.", th.active_task_slug, th.thread_id)
+                let _ = self.db.clear_chat_route_active_task(route)?;
+                format!("Detached worker `{}` from `{}`. Messages here now go back to the **Baldric Overseer**.", th.active_task_slug, th.route_id)
             } else {
                 let _ = self.db.delete_kv("overseer_session")?;
                 "Reset centralized **Baldric Overseer** session. Next message will start a fresh Overseer conversation.".into()
             };
-            self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+            self.enqueue_outbox_for_route(route, &reply, "message", None, Some(cmd_dedup))?;
             return Ok(0);
         }
 
@@ -1013,41 +1092,43 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                     "text": ask_part,
                     "force_new": force_new,
                     "model": model,
+                    "route_id": route.canonical(),
                 });
-                if let Some(tid) = thread_id {
-                    payload["thread_id"] = json!(tid);
+                let tv = route.to_thread_json();
+                if !tv.is_null() {
+                    payload["thread_id"] = tv;
                 }
                 if !attachments.is_empty() {
                     payload["files"] = json!(attachments);
                 }
                 let eid = self.db.enqueue_event(
-                    "telegram",
+                    source_str,
                     "repo_dispatch",
                     &payload,
-                    Some(&format!("tg:{update_id}")),
+                    Some(&msg.external_id),
                     Some(repo_arg),
                     None,
                     6,
                 )?;
                 if eid.is_some() {
                     let mode_txt = if force_new { "new conversation" } else { "active conversation" };
-                    self.enqueue_outbox_in_thread(
+                    self.enqueue_outbox_for_route(
+                        route,
                         &format!("Routing to **`{repo_arg}`** ({mode_txt}, `{model}`)..."),
                         "message",
                         None,
-                        Some(&cmd_dedup),
-                        thread_id,
+                        Some(cmd_dedup),
                     )?;
                     return Ok(1);
                 }
                 return Ok(0);
             } else {
-                self.enqueue_outbox_in_thread(
+                self.enqueue_outbox_for_route(
+                    route,
                     "Usage: `/repo <name> [--new] <instruction>`",
                     "message",
                     None,
-                    Some(&cmd_dedup),
-                    thread_id,
+                    Some(cmd_dedup),
                 )?;
                 return Ok(0);
             }
@@ -1065,7 +1146,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             };
             if !lid.is_empty() {
                 let reason = if note.is_empty() {
-                    format!("user {cmd_name} via Telegram")
+                    format!("user {cmd_name} via {surface_name}")
                 } else {
                     note.to_string()
                 };
@@ -1089,7 +1170,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                     }
                     Err(_) => format!("Ledger item `{lid}` not found."),
                 };
-                self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+                self.enqueue_outbox_for_route(route, &reply, "message", None, Some(cmd_dedup))?;
                 return Ok(0);
             }
         }
@@ -1104,7 +1185,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                     Ok(delta) => {
                         let until = format_iso(utc_now() + delta);
                         let reason = if note.is_empty() {
-                            format!("snoozed {dur_spec} via Telegram")
+                            format!("snoozed {dur_spec} via {surface_name}")
                         } else {
                             note.to_string()
                         };
@@ -1127,7 +1208,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                     }
                     Err(e) => format!("Could not snooze `{lid}`: {e}"),
                 };
-                self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+                self.enqueue_outbox_for_route(route, &reply, "message", None, Some(cmd_dedup))?;
                 return Ok(0);
             }
         }
@@ -1142,7 +1223,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             let note = parts.get(2).map(|s| s.trim()).unwrap_or("");
             if !lid.is_empty() {
                 let reason = if note.is_empty() {
-                    format!("reprioritized to P{prio} via Telegram")
+                    format!("reprioritized to P{prio} via {surface_name}")
                 } else {
                     note.to_string()
                 };
@@ -1161,28 +1242,28 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                     }
                     Err(_) => format!("Ledger item `{lid}` not found."),
                 };
-                self.enqueue_outbox_in_thread(&reply, "message", None, Some(&cmd_dedup), thread_id)?;
+                self.enqueue_outbox_for_route(route, &reply, "message", None, Some(cmd_dedup))?;
                 return Ok(0);
             }
         }
 
         if !has_args && cmd_word == "/ingest" {
             let eid = self.db.enqueue_event(
-                "telegram",
+                source_str,
                 "ingest_trigger",
                 &json!({"reason": "manual /ingest command", "manual": true}),
-                Some(&format!("tg:{update_id}")),
+                Some(&msg.external_id),
                 None,
                 None,
                 0,
             )?;
             if eid.is_some() {
-                self.enqueue_outbox_in_thread(
+                self.enqueue_outbox_for_route(
+                    route,
                     "Queued an ingestion pass.",
                     "message",
                     None,
-                    Some(&cmd_dedup),
-                    thread_id,
+                    Some(cmd_dedup),
                 )?;
                 return Ok(1);
             }
@@ -1191,21 +1272,21 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 
         if !has_args && cmd_word == "/brief-now" {
             let eid = self.db.enqueue_event(
-                "telegram",
+                source_str,
                 "brief_trigger",
                 &json!({"reason": "manual /brief-now command", "manual": true}),
-                Some(&format!("tg:{update_id}")),
+                Some(&msg.external_id),
                 None,
                 None,
                 0,
             )?;
             if eid.is_some() {
-                self.enqueue_outbox_in_thread(
+                self.enqueue_outbox_for_route(
+                    route,
                     "Generating a fresh brief now...",
                     "message",
                     None,
-                    Some(&cmd_dedup),
-                    thread_id,
+                    Some(cmd_dedup),
                 )?;
                 return Ok(1);
             }
@@ -1213,26 +1294,31 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         }
 
         if !has_args && cmd_word == "/review" {
-            let mut pl = json!({"reason": "manual /review command", "manual": true});
-            if let Some(tid) = thread_id {
-                pl["thread_id"] = json!(tid);
+            let mut pl = json!({
+                "reason": "manual /review command",
+                "manual": true,
+                "route_id": route.canonical(),
+            });
+            let tv = route.to_thread_json();
+            if !tv.is_null() {
+                pl["thread_id"] = tv;
             }
             let eid = self.db.enqueue_event(
-                "telegram",
+                source_str,
                 "review_trigger",
                 &pl,
-                Some(&format!("tg:{update_id}")),
+                Some(&msg.external_id),
                 None,
                 None,
                 0,
             )?;
             if eid.is_some() {
-                self.enqueue_outbox_in_thread(
+                self.enqueue_outbox_for_route(
+                    route,
                     "Generating your weekly review now...",
                     "message",
                     None,
-                    Some(&cmd_dedup),
-                    thread_id,
+                    Some(cmd_dedup),
                 )?;
                 return Ok(1);
             }
@@ -1241,21 +1327,21 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 
         if !has_args && cmd_word == "/dream" {
             let eid = self.db.enqueue_event(
-                "telegram",
+                source_str,
                 "dream_trigger",
                 &json!({"reason": "manual /dream command", "manual": true}),
-                Some(&format!("tg:{update_id}")),
+                Some(&msg.external_id),
                 None,
                 None,
                 0,
             )?;
             if eid.is_some() {
-                self.enqueue_outbox_in_thread(
+                self.enqueue_outbox_for_route(
+                    route,
                     "Queued a consolidation/dream pass (will run once active workers are idle).",
                     "message",
                     None,
-                    Some(&cmd_dedup),
-                    thread_id,
+                    Some(cmd_dedup),
                 )?;
                 return Ok(1);
             }
@@ -1275,7 +1361,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 let model_tier = self.cfg.model_for_complexity(complexity);
                 let title: String = ask.lines().next().unwrap_or(ask).chars().take(80).collect();
                 let body = format!("# {title}\n\n## Goal\n{ask}\n");
-                let doc = create_task(
+                let doc = create_task_with_route(
                     &self.cfg.paths(),
                     &CreateTaskOpts {
                         title: &title,
@@ -1288,30 +1374,37 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                         next_check: "",
                         verification_steps: Vec::new(),
                     },
+                    if route.is_telegram_general() { None } else { Some(route) },
                 )?;
-                let mut dpayload = json!({"task_slug": doc.slug, "model": model_tier, "direct_ask": true});
-                if let Some(tid) = thread_id {
-                    dpayload["thread_id"] = json!(tid);
+                let mut dpayload = json!({
+                    "task_slug": doc.slug,
+                    "model": model_tier,
+                    "direct_ask": true,
+                    "route_id": route.canonical(),
+                });
+                let tv = route.to_thread_json();
+                if !tv.is_null() {
+                    dpayload["thread_id"] = tv;
                 }
                 let eid = self.db.enqueue_event(
-                    "telegram",
+                    source_str,
                     "task_dispatch",
                     &dpayload,
-                    Some(&format!("tg:{update_id}")),
+                    Some(&msg.external_id),
                     Some(&doc.slug),
                     None,
                     5,
                 )?;
                 if eid.is_some() {
-                    self.enqueue_outbox_in_thread(
+                    self.enqueue_outbox_for_route(
+                        route,
                         &format!(
                             "Dispatched `{}` directly to **{complexity}** (`{model_tier}`).",
                             doc.slug
                         ),
                         "message",
                         None,
-                        Some(&cmd_dedup),
-                        thread_id,
+                        Some(cmd_dedup),
                     )?;
                     return Ok(1);
                 }
@@ -1326,11 +1419,12 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             let note = parts.get(2).map(|s| s.trim()).unwrap_or("");
             if !slug.is_empty() {
                 return self.enqueue_approval(
-                    &format!("tg:{update_id}"),
+                    &msg.external_id,
                     slug,
                     approved,
                     note,
-                    thread_id,
+                    Some(route),
+                    surface_name,
                 );
             }
         }
@@ -1346,12 +1440,21 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             (false, text)
         };
 
-        // Auto-route repo-bound threads to repo; patch worker-bound threads directly to their Worker;
-        // tag topic-bound threads with topic_slug + thread_title for the Overseer.
+        // Resolve direct route or inherit from parent Space (e.g. Discord Forum/Text channel -> Thread)
         let mut bound_topic_slug: Option<String> = None;
-        let mut thread_title: Option<String> = None;
-        if let Some(tid) = thread_id {
-            if let Some(th) = self.db.get_telegram_thread(tid)? {
+        let mut thread_title: Option<String> = msg
+            .thread_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if !route.is_telegram_general() {
+            if let Some(th) = self.db.resolve_effective_chat_route(
+                route,
+                msg.parent_route.as_ref(),
+                msg.thread_name.as_deref(),
+            )? {
                 if !th.title.is_empty() {
                     thread_title = Some(th.title.clone());
                 }
@@ -1373,17 +1476,21 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                         "text": effective_text,
                         "force_new": false,
                         "model": model,
-                        "thread_id": tid,
-                        "message_id": raw_msg.get("message_id"),
+                        "route_id": route.canonical(),
+                        "message_id": msg.message_id,
                     });
+                    let tv = route.to_thread_json();
+                    if !tv.is_null() {
+                        payload["thread_id"] = tv;
+                    }
                     if !attachments.is_empty() {
                         payload["files"] = json!(attachments);
                     }
                     let eid = self.db.enqueue_event(
-                        "telegram",
+                        source_str,
                         "repo_dispatch",
                         &payload,
-                        Some(&format!("tg:{update_id}")),
+                        Some(&msg.external_id),
                         Some(&th.repo_name),
                         None,
                         6,
@@ -1414,9 +1521,13 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                             "task_slug": th.active_task_slug,
                             "followup": true,
                             "text": effective_text,
-                            "thread_id": tid,
-                            "message_id": raw_msg.get("message_id"),
+                            "route_id": route.canonical(),
+                            "message_id": msg.message_id,
                         });
+                        let tv = route.to_thread_json();
+                        if !tv.is_null() {
+                            payload["thread_id"] = tv;
+                        }
                         if !attachments.is_empty() {
                             payload["attachments"] = json!(attachments);
                         }
@@ -1424,17 +1535,17 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                             payload["model"] = Value::String(self.cfg.model_for_complexity(hint));
                         }
                         let eid = self.db.enqueue_event(
-                            "telegram",
+                            source_str,
                             "task_dispatch",
                             &payload,
-                            Some(&format!("tg:{update_id}")),
+                            Some(&msg.external_id),
                             Some(&th.active_task_slug),
                             None,
                             6,
                         )?;
                         return Ok(usize::from(eid.is_some()));
                     } else {
-                        let _ = self.db.clear_telegram_thread_active_task(tid)?;
+                        let _ = self.db.clear_chat_route_active_task(route)?;
                     }
                 }
                 if th.kind == "topic" && !th.topic_slug.is_empty() {
@@ -1450,14 +1561,17 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         };
         let mut payload = json!({
             "text": effective_text,
-            "message_id": raw_msg.get("message_id"),
-            "date": raw_msg.get("date"),
+            "surface": source_str,
+            "route_id": route.canonical(),
+            "message_id": msg.message_id,
+            "date": msg.timestamp,
         });
         if !attachments.is_empty() {
             payload["attachments"] = json!(attachments);
         }
-        if let Some(tid) = thread_id {
-            payload["thread_id"] = json!(tid);
+        let tv = route.to_thread_json();
+        if !tv.is_null() {
+            payload["thread_id"] = tv;
         }
         if let Some(ttitle) = thread_title {
             payload["thread_title"] = Value::String(ttitle);
@@ -1468,16 +1582,15 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         if let Some(hint) = detect_complexity_hint(text) {
             payload["requested_complexity"] = Value::String(hint.to_string());
         }
-        let fwd = extract_forward_origin(raw_msg);
-        if !fwd.is_empty() {
-            payload["forwarded_from"] = Value::String(fwd);
+        if !msg.forwarded_from.is_empty() {
+            payload["forwarded_from"] = Value::String(msg.forwarded_from);
         }
 
         let eid = self.db.enqueue_event(
-            "telegram",
+            source_str,
             "user_message",
             &payload,
-            Some(&format!("tg:{update_id}")),
+            Some(&msg.external_id),
             None,
             None,
             0,
@@ -1491,7 +1604,8 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         slug: &str,
         approved: bool,
         note: &str,
-        thread_id: Option<i64>,
+        route: Option<&RouteId>,
+        surface_name: &str,
     ) -> Result<usize> {
         let task_path = resolve_task_path(&self.cfg.paths(), slug);
         let mut resolved_slug = slug.to_string();
@@ -1511,9 +1625,9 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 format!("rejected: {}", if note.is_empty() { "user rejected" } else { note })
             };
             let append = if note.is_empty() {
-                format!("User {decision} via Telegram.")
+                format!("User {decision} via {surface_name}.")
             } else {
-                format!("User {decision} via Telegram. Note: {note}")
+                format!("User {decision} via {surface_name}. Note: {note}")
             };
             let _ = update_task(
                 &self.cfg.paths(),
@@ -1532,8 +1646,12 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             "approved": approved,
             "note": note,
         });
-        if let Some(tid) = thread_id {
-            payload["thread_id"] = json!(tid);
+        if let Some(r) = route {
+            payload["route_id"] = Value::String(r.canonical());
+            let tv = r.to_thread_json();
+            if !tv.is_null() {
+                payload["thread_id"] = tv;
+            }
         }
         let eid = self.db.enqueue_event(
             "approval",
@@ -1804,7 +1922,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         Ok(finished)
     }
 
-    fn resolve_run_thread_id(&self, run: &crate::db::Run) -> Option<i64> {
+    fn resolve_run_route(&self, run: &crate::db::Run) -> Option<RouteId> {
         let kv_key = if run.role == "repo_worker" {
             format!("repo_run:{}", run.id)
         } else {
@@ -1812,8 +1930,8 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         };
         if let Ok(Some(raw)) = self.db.get_kv(&kv_key) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(tid) = v.get("thread_id").and_then(|x| x.as_i64()) {
-                    return Some(tid);
+                if let Some(r) = extract_route_from_value(&v) {
+                    return Some(r);
                 }
             }
         }
@@ -1821,8 +1939,8 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             let p = resolve_task_path(&self.cfg.paths(), slug);
             if p.exists() {
                 if let Ok(doc) = parse_task_file(&p) {
-                    if let Some(tid) = doc.thread_id() {
-                        return Some(tid);
+                    if let Some(r) = doc.route_id() {
+                        return Some(r);
                     }
                 }
             }
@@ -1858,7 +1976,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         self.db.set_kv(&alert_key, &marker)?;
 
         let slug = run.task_slug.as_deref().unwrap_or(&run.id);
-        let thread_id = self.resolve_run_thread_id(run);
+        let route = self.resolve_run_route(run);
         let mins = stalled_sec / 60;
         let secs = stalled_sec % 60;
         let age_str = if mins > 0 {
@@ -1887,8 +2005,12 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             "pending_tool": liveness.pending_tool,
             "text": detail,
         });
-        if let Some(tid) = thread_id {
-            payload["thread_id"] = json!(tid);
+        if let Some(r) = &route {
+            payload["route_id"] = Value::String(r.canonical());
+            let tv = r.to_thread_json();
+            if !tv.is_null() {
+                payload["thread_id"] = tv;
+            }
         }
         self.db.enqueue_event(
             "watchdog",
@@ -1910,7 +2032,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_else(|| json!({}));
         let prev_step = meta.get("prev_step").and_then(|v| v.as_i64()).unwrap_or(-1);
-        let thread_id = self.resolve_run_thread_id(run);
+        let route = self.resolve_run_route(run);
         let slug = run.task_slug.as_deref().unwrap_or(&run.id);
 
         let (_new_step, reply_text) = extract_latest_assistant_reply(
@@ -1935,8 +2057,12 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             "conversation_id": conversation_id,
             "text": body,
         });
-        if let Some(tid) = thread_id {
-            payload["thread_id"] = json!(tid);
+        if let Some(r) = &route {
+            payload["route_id"] = Value::String(r.canonical());
+            let tv = r.to_thread_json();
+            if !tv.is_null() {
+                payload["thread_id"] = tv;
+            }
         }
         self.db.enqueue_event(
             "watchdog",
@@ -1952,7 +2078,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 
     fn emit_worker_timeout_alert(&self, run: &crate::db::Run) -> Result<()> {
         let slug = run.task_slug.as_deref().unwrap_or(&run.id);
-        let thread_id = self.resolve_run_thread_id(run);
+        let route = self.resolve_run_route(run);
         let cid = run.conversation_id.as_deref().unwrap_or("");
         let mut payload = json!({
             "task_slug": slug,
@@ -1964,8 +2090,12 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 run.role, self.cfg.run_timeout_sec
             ),
         });
-        if let Some(tid) = thread_id {
-            payload["thread_id"] = json!(tid);
+        if let Some(r) = &route {
+            payload["route_id"] = Value::String(r.canonical());
+            let tv = r.to_thread_json();
+            if !tv.is_null() {
+                payload["thread_id"] = tv;
+            }
         }
         self.db.enqueue_event(
             "watchdog",
@@ -1999,7 +2129,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             .or(fallback_repo)
             .unwrap_or("repo");
         let prev_step = meta.get("prev_step").and_then(|v| v.as_i64()).unwrap_or(-1);
-        let thread_id = meta.get("thread_id").and_then(|v| v.as_i64());
+        let route = extract_route_from_value(&meta);
         let ask = meta.get("ask").and_then(|v| v.as_str()).unwrap_or("");
 
         let (_new_step, reply_text) = extract_latest_assistant_reply(
@@ -2025,8 +2155,12 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             "ask": ask,
             "text": report_body,
         });
-        if let Some(tid) = thread_id {
-            payload["thread_id"] = json!(tid);
+        if let Some(r) = &route {
+            payload["route_id"] = Value::String(r.canonical());
+            let tv = r.to_thread_json();
+            if !tv.is_null() {
+                payload["thread_id"] = tv;
+            }
         }
 
         self.db.enqueue_event(
@@ -2148,7 +2282,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let mut task_slug = initial_slug.to_string();
         let mut complexity = "standard".to_string();
         let mut conv_id = ev.conversation_id.clone().unwrap_or_default();
-        let mut thread_id = ev.payload.get("thread_id").and_then(|v| v.as_i64());
+        let mut route = extract_route_from_value(&ev.payload);
         let mut model_override = ev
             .payload
             .get("model")
@@ -2162,8 +2296,8 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             if conv_id.is_empty() {
                 conv_id = doc.meta_str("conversation_id");
             }
-            if thread_id.is_none() {
-                thread_id = doc.thread_id();
+            if route.is_none() {
+                route = doc.route_id();
             }
             if model_override.is_none() {
                 let mt = doc.meta_str("model_tier");
@@ -2206,7 +2340,13 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 extract_latest_assistant_reply(&self.cfg.brain_dir, &conv_id, -1, 100);
             prev_step = cur_step;
             let resume_prompt = if is_followup {
-                build_worker_followup_prompt(&self.cfg, &run_id, &task_slug, &claimed[0], thread_id)
+                build_worker_followup_prompt(
+                    &self.cfg,
+                    &run_id,
+                    &task_slug,
+                    &claimed[0],
+                    route.as_ref(),
+                )
             } else {
                 build_worker_prompt(&self.cfg, &self.db, &run_id, &task_slug, Some(&claimed[0]))
             };
@@ -2254,19 +2394,22 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 );
             }
         }
-        if let Some(tid) = thread_id {
-            let is_repo = self
-                .db
-                .get_telegram_thread(tid)?
-                .map(|th| th.kind == "repo")
-                .unwrap_or(false);
-            if !is_repo {
-                let _ = self.db.set_telegram_thread_active_task(tid, &task_slug);
+        if let Some(r) = &route {
+            if !r.is_telegram_general() {
+                let is_repo = self
+                    .db
+                    .get_chat_route(&r.canonical())?
+                    .map(|th| th.kind == "repo")
+                    .unwrap_or(false);
+                if !is_repo {
+                    let _ = self.db.set_chat_route_active_task(r, &task_slug);
+                }
             }
         }
         let wmeta = json!({
             "task_slug": task_slug,
-            "thread_id": thread_id,
+            "route_id": route.as_ref().map(|r| r.canonical()),
+            "thread_id": route.as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
             "conversation_id": res.conversation_id,
             "prev_step": prev_step,
         });
@@ -2274,7 +2417,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             .db
             .set_kv(&format!("worker_run:{run_id}"), &wmeta.to_string());
         self.log_info(&format!(
-            "Dispatched worker run={run_id} task={task_slug} model={model} thread={thread_id:?}"
+            "Dispatched worker run={run_id} task={task_slug} model={model} route={route:?}"
         ));
         Ok(Some(run_id))
     }
@@ -2310,7 +2453,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             .get("force_new")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let thread_id = ev.payload.get("thread_id").and_then(|v| v.as_i64());
+        let route = extract_route_from_value(&ev.payload);
         let model = ev
             .payload
             .get("model")
@@ -2323,8 +2466,8 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let mut project_id = String::new();
         let mut conv_id = ev.conversation_id.clone().unwrap_or_default();
 
-        if let Some(tid) = thread_id {
-            if let Some(th) = self.db.get_telegram_thread(tid)? {
+        if let Some(r) = &route {
+            if let Some(th) = self.db.get_chat_route(&r.canonical())? {
                 if th.kind == "repo" && th.repo_name.eq_ignore_ascii_case(initial_repo) {
                     repo_name = th.repo_name;
                     if !th.project_id.is_empty() {
@@ -2367,12 +2510,13 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             let msg = format!(
                 "Could not dispatch to repo **`{repo_name}`** — no Antigravity workspace `project_id` or prior conversation found.\nOpen one conversation in `{repo_name}` and run `/ingest` so Baldric learns its workspace."
             );
-            self.enqueue_outbox_in_thread(
+            let reply_route = route.clone().unwrap_or_else(|| RouteId::telegram(None));
+            self.enqueue_outbox_for_route(
+                &reply_route,
                 &msg,
                 "message",
                 None,
                 Some(&format!("repo_err:{run_id}")),
-                thread_id,
             )?;
             return Ok(None);
         }
@@ -2465,12 +2609,13 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             let short_err: String = res.error.chars().take(240).collect();
             self.db.finish_run(&run_id, "failed", &short_err)?;
             let msg = format!("Failed to dispatch to **`{repo_name}`**: `{short_err}`");
-            self.enqueue_outbox_in_thread(
+            let reply_route = route.clone().unwrap_or_else(|| RouteId::telegram(None));
+            self.enqueue_outbox_for_route(
+                &reply_route,
                 &msg,
                 "message",
                 None,
                 Some(&format!("repo_err:{run_id}")),
-                thread_id,
             )?;
             return Ok(None);
         }
@@ -2482,11 +2627,12 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         };
         if !active_cid.is_empty() {
             self.db.attach_run_conversation(&run_id, &active_cid)?;
-            if let Some(tid) = thread_id {
-                if let Some(th) = self.db.get_telegram_thread(tid)? {
+            if let Some(r) = &route {
+                if let Some(th) = self.db.get_chat_route(&r.canonical())? {
                     if th.kind == "repo" && th.repo_name.eq_ignore_ascii_case(&repo_name) {
-                        let _ = self.db.upsert_telegram_thread(
-                            tid,
+                        let _ = self.db.upsert_chat_route(
+                            r,
+                            &th.parent_id,
                             &th.title,
                             "repo",
                             &repo_name,
@@ -2522,7 +2668,8 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let ask_preview: String = ask.chars().take(240).collect();
         let meta = json!({
             "repo_name": repo_name,
-            "thread_id": thread_id,
+            "route_id": route.as_ref().map(|r| r.canonical()),
+            "thread_id": route.as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
             "conversation_id": active_cid,
             "prev_step": prev_step,
             "ask": ask_preview,
@@ -2935,11 +3082,11 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let manual = events
             .iter()
             .any(|e| e.payload.get("manual").and_then(|v| v.as_bool()).unwrap_or(false));
-        let thread_id = events
+        let route = events
             .iter()
             .rev()
-            .find_map(|e| e.payload.get("thread_id").and_then(|v| v.as_i64()));
-        let prompt = build_weekly_review_prompt(&self.cfg, &self.db, &run_id, manual, thread_id);
+            .find_map(|e| extract_route_from_value(&e.payload));
+        let prompt = build_weekly_review_prompt(&self.cfg, &self.db, &run_id, manual, route.as_ref());
         let res = self.dispatcher.new_conversation(
             &prompt,
             &model,
@@ -2983,6 +3130,30 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 item.text.clone()
             };
 
+            let route = extract_route_from_value(&item.meta);
+            let target_channel = if item.channel == "discord"
+                || route.as_ref().map(|r| r.surface()) == Some(ChatSurface::Discord)
+            {
+                ChatSurface::Discord
+            } else {
+                ChatSurface::Telegram
+            };
+
+            if target_channel == ChatSurface::Discord {
+                // Phase 2 wires live DiscordTransport here; in Phase 1 log cleanly in local-only mode.
+                self.log_info(&format!("[OUTBOX:discord:{}] {report_text}", item.kind));
+                self.db.mark_outbox_sent(item.id, Some("local-discord"))?;
+                append_reported(
+                    &self.cfg.paths(),
+                    &report_text,
+                    &item.kind,
+                    item.task_slug.as_deref(),
+                    self.cfg.reported_max_entries,
+                )?;
+                sent_count += 1;
+                continue;
+            }
+
             if !self.telegram.enabled() {
                 self.log_info(&format!("[OUTBOX:{}] {report_text}", item.kind));
                 self.db.mark_outbox_sent(item.id, Some("local"))?;
@@ -3009,7 +3180,10 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 None
             };
 
-            let thread_id = item.meta.get("thread_id").and_then(|v| v.as_i64());
+            let thread_id = route
+                .as_ref()
+                .and_then(|r| r.telegram_thread_id())
+                .or_else(|| item.meta.get("thread_id").and_then(|v| v.as_i64()));
             let send_res = if let Some(fp) = file_path {
                 self.telegram.send_document(
                     Path::new(fp),

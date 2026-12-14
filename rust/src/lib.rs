@@ -15,5 +15,6 @@ pub mod projects;
 pub mod prompts;
 pub mod reminders;
 pub mod render;
+pub mod route;
 pub mod telegram;
 pub mod usage;

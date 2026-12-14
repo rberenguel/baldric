@@ -127,16 +127,18 @@ fn format_intake_events(events: &[Event]) -> (Vec<String>, Vec<String>, Vec<Stri
             .unwrap_or_else(|| serde_json::to_string(&ev.payload).unwrap_or_default());
 
         let mut extra = String::new();
-        if let Some(tid) = ev.payload.get("thread_id").and_then(|v| v.as_i64()) {
+        if let Some(tid_tag) = crate::route::extract_route_from_value(&ev.payload)
+            .and_then(|r| r.cli_thread_arg())
+        {
             let ttitle = ev
                 .payload
                 .get("thread_title")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty());
             if let Some(t) = ttitle {
-                extra.push_str(&format!(" | thread_id={tid} ({t})"));
+                extra.push_str(&format!(" | thread_id={tid_tag} ({t})"));
             } else {
-                extra.push_str(&format!(" | thread_id={tid}"));
+                extra.push_str(&format!(" | thread_id={tid_tag}"));
             }
         }
         if let Some(tslug) = ev
@@ -346,7 +348,7 @@ pub fn build_worker_followup_prompt(
     run_id: &str,
     task_slug: &str,
     ev: &Event,
-    thread_id: Option<i64>,
+    route: Option<&crate::route::RouteId>,
 ) -> String {
     let baldric_bin = baldric_bin_str(cfg);
     let text = ev
@@ -365,12 +367,15 @@ pub fn build_worker_followup_prompt(
             format!("\nAttached files: {}", items.join(", "))
         })
         .unwrap_or_default();
-    let tid_note = thread_id
-        .map(|t| format!(" (Telegram thread #{t})"))
+    let surface_name = route
+        .map(|r| r.surface().display_name())
+        .unwrap_or("Chat");
+    let tid_note = route
+        .map(|r| format!(" ({})", r.display_label()))
         .unwrap_or_default();
 
     format!(
-        "[Patched-through Telegram follow-up for task `{task_slug}`{tid_note} | run `{run_id}`]\n\n\
+        "[Patched-through {surface_name} follow-up for task `{task_slug}`{tid_note} | run `{run_id}`]\n\n\
 User message:\n{text}{att_str}\n\n\
 If this is a follow-up within your task scope, handle it and report back via `{baldric_bin} report {task_slug} --status <done|approval|blocked> --run-id {run_id} \"<concise summary>\"`.\n\
 If this is OUTSIDE your task scope (e.g. a baldric/intake bug, another repo, or a separate request needing the Overseer), escalate up to the Overseer immediately:\n\
@@ -705,7 +710,7 @@ pub fn build_weekly_review_prompt(
     db: &BaldricDB,
     run_id: &str,
     manual: bool,
-    thread_id: Option<i64>,
+    route: Option<&crate::route::RouteId>,
 ) -> String {
     let paths = cfg.paths();
     let now = utc_now();
@@ -778,7 +783,8 @@ pub fn build_weekly_review_prompt(
     } else {
         format!("review:{today}")
     };
-    let thread_flag = thread_id
+    let thread_flag = route
+        .and_then(|r| r.cli_thread_arg())
         .map(|tid| format!("--thread {tid} "))
         .unwrap_or_default();
 
