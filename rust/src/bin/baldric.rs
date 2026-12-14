@@ -13,6 +13,7 @@ use baldric::db::{
     format_iso, parse_iso, utc_now, utc_now_iso, BaldricDB, LedgerUpdate, NewLedgerItem,
     ProjectStateUpdate,
 };
+use baldric::discord::{DiscordClient, DiscordTransport};
 use baldric::imap_mail::{build_icloud_client, sync_icloud_mail, ImapMailClient};
 use baldric::ingest::{
     commit_pending_conv_watermarks, run_deterministic_ingest, sync_projects_state_topic,
@@ -550,7 +551,7 @@ enum ThreadCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Create a new Telegram forum topic (bound to a repo or memory topic)
+    /// Create a new Telegram forum topic or Discord thread (with --parent dc:<channel_id>)
     Create {
         title: String,
         #[arg(long)]
@@ -559,6 +560,14 @@ enum ThreadCmd {
         topic: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Discord parent Text/Forum channel route (`dc:<channel_id>`) to create a Discord thread inside
+        #[arg(long)]
+        parent: Option<String>,
+    },
+    /// Rename a Discord thread (via PATCH /channels/{id}) and update its title in chat_routes
+    Rename {
+        thread_id: String,
+        name: String,
     },
     /// Bind an existing chat route (`<tid>`, `tg:<tid>`, or `dc:<channel_id>`) to a repo or memory topic
     Bind {
@@ -1144,62 +1153,141 @@ fn main() -> Result<()> {
                     repo,
                     topic,
                     model,
+                    parent,
                 } => {
-                    let tok = cfg.telegram_bot_token();
-                    if tok.is_empty() || cfg.telegram_allowed_chat_id == 0 {
-                        bail!("Telegram bot token or chat_id not configured");
-                    }
-                    let tg = TelegramClient::new(
-                        tok,
-                        cfg.telegram_allowed_chat_id,
-                        cfg.telegram_poll_timeout_sec,
-                        cfg.rate_limit_max_messages,
-                        cfg.rate_limit_window_sec,
-                    );
-                    let (kind, repo_name, topic_slug, project_id, conv_id) =
-                        if let Some(ts) = topic.as_deref() {
-                            let slug = ensure_topic_exists(
-                                &cfg.paths(),
-                                &db,
-                                ts,
-                                &title,
-                                cfg.max_topic_lines,
-                            )?;
-                            ("topic", String::new(), slug, String::new(), String::new())
-                        } else {
-                            let target_repo = repo.as_deref().unwrap_or(&title);
-                            let resolved = db.resolve_repo_target(target_repo)?;
-                            match resolved {
-                                Some((cname, pid, cid)) => {
-                                    ("repo", cname, String::new(), pid, cid)
-                                }
-                                None if repo.is_some() => {
-                                    bail!("Tracked repo '{}' not found in project_state", target_repo);
-                                }
-                                None => {
-                                    let slug = ensure_topic_exists(
-                                        &cfg.paths(),
-                                        &db,
-                                        &title,
-                                        &title,
-                                        cfg.max_topic_lines,
-                                    )?;
-                                    ("topic", String::new(), slug, String::new(), String::new())
-                                }
-                            }
+                    if let Some(parent_raw) = parent.as_deref() {
+                        let parent_route = RouteId::parse(parent_raw)?;
+                        let Some(parent_cid) = parent_route.discord_channel_id() else {
+                            bail!("--parent must be a Discord channel route (dc:<channel_id>)");
                         };
-                    let tid = tg.create_forum_topic(&title)?;
-                    let saved = db.upsert_telegram_thread(
-                        tid,
-                        &title,
-                        kind,
-                        &repo_name,
-                        &topic_slug,
-                        &project_id,
-                        &conv_id,
-                        model.as_deref().unwrap_or(""),
-                    )?;
-                    print_json(&saved)?;
+                        let dc = DiscordClient::new(
+                            cfg.discord_enabled,
+                            cfg.discord_bot_token(),
+                            cfg.discord_allowed_guild_id.clone(),
+                            cfg.discord_allowed_user_id.clone(),
+                            cfg.rate_limit_max_messages,
+                            cfg.rate_limit_window_sec,
+                        );
+                        if !dc.enabled() {
+                            bail!("Discord is not enabled or bot token is not configured");
+                        }
+                        let inherited = db.get_chat_route(&parent_route.canonical())?;
+                        let (kind, repo_name, topic_slug, project_id, conv_id) =
+                            if let Some(ts) = topic.as_deref() {
+                                let slug = ensure_topic_exists(
+                                    &cfg.paths(),
+                                    &db,
+                                    ts,
+                                    &title,
+                                    cfg.max_topic_lines,
+                                )?;
+                                ("topic".to_string(), String::new(), slug, String::new(), String::new())
+                            } else if let Some(rp) = repo.as_deref() {
+                                let Some((cname, pid, cid)) = db.resolve_repo_target(rp)? else {
+                                    bail!("Tracked repo '{rp}' not found in project_state");
+                                };
+                                ("repo".to_string(), cname, String::new(), pid, cid)
+                            } else if let Some(p) = inherited.filter(|r| r.kind != "general") {
+                                (p.kind, p.repo_name, p.topic_slug, p.project_id, String::new())
+                            } else {
+                                ("general".to_string(), String::new(), String::new(), String::new(), String::new())
+                            };
+                        let new_tid = dc.create_thread(parent_cid, &title, Some(&format!("Thread **{title}** created.")))?;
+                        let child_route = RouteId::discord(&new_tid);
+                        let saved = db.upsert_chat_route(
+                            &child_route,
+                            parent_cid,
+                            &title,
+                            &kind,
+                            &repo_name,
+                            &topic_slug,
+                            &project_id,
+                            &conv_id,
+                            model.as_deref().unwrap_or(""),
+                        )?;
+                        print_json(&saved)?;
+                    } else {
+                        let tok = cfg.telegram_bot_token();
+                        if tok.is_empty() || cfg.telegram_allowed_chat_id == 0 {
+                            bail!("Telegram bot token or chat_id not configured");
+                        }
+                        let tg = TelegramClient::new(
+                            tok,
+                            cfg.telegram_allowed_chat_id,
+                            cfg.telegram_poll_timeout_sec,
+                            cfg.rate_limit_max_messages,
+                            cfg.rate_limit_window_sec,
+                        );
+                        let (kind, repo_name, topic_slug, project_id, conv_id) =
+                            if let Some(ts) = topic.as_deref() {
+                                let slug = ensure_topic_exists(
+                                    &cfg.paths(),
+                                    &db,
+                                    ts,
+                                    &title,
+                                    cfg.max_topic_lines,
+                                )?;
+                                ("topic", String::new(), slug, String::new(), String::new())
+                            } else {
+                                let target_repo = repo.as_deref().unwrap_or(&title);
+                                let resolved = db.resolve_repo_target(target_repo)?;
+                                match resolved {
+                                    Some((cname, pid, cid)) => {
+                                        ("repo", cname, String::new(), pid, cid)
+                                    }
+                                    None if repo.is_some() => {
+                                        bail!("Tracked repo '{}' not found in project_state", target_repo);
+                                    }
+                                    None => {
+                                        let slug = ensure_topic_exists(
+                                            &cfg.paths(),
+                                            &db,
+                                            &title,
+                                            &title,
+                                            cfg.max_topic_lines,
+                                        )?;
+                                        ("topic", String::new(), slug, String::new(), String::new())
+                                    }
+                                }
+                            };
+                        let tid = tg.create_forum_topic(&title)?;
+                        let saved = db.upsert_telegram_thread(
+                            tid,
+                            &title,
+                            kind,
+                            &repo_name,
+                            &topic_slug,
+                            &project_id,
+                            &conv_id,
+                            model.as_deref().unwrap_or(""),
+                        )?;
+                        print_json(&saved)?;
+                    }
+                }
+                ThreadCmd::Rename { thread_id, name } => {
+                    let route = RouteId::parse(&thread_id)?;
+                    let mut remote_renamed = false;
+                    if let Some(dc_cid) = route.discord_channel_id() {
+                        let dc = DiscordClient::new(
+                            cfg.discord_enabled,
+                            cfg.discord_bot_token(),
+                            cfg.discord_allowed_guild_id.clone(),
+                            cfg.discord_allowed_user_id.clone(),
+                            cfg.rate_limit_max_messages,
+                            cfg.rate_limit_window_sec,
+                        );
+                        if dc.enabled() {
+                            dc.rename_thread(dc_cid, &name)?;
+                            remote_renamed = true;
+                        }
+                    }
+                    let updated = db.update_chat_route_title(&route, &name)?;
+                    print_json(&json!({
+                        "route_id": route.canonical(),
+                        "title": name,
+                        "db_updated": updated,
+                        "remote_renamed": remote_renamed,
+                    }))?;
                 }
                 ThreadCmd::Bind {
                     thread_id,

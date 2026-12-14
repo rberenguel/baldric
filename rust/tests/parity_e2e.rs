@@ -12,12 +12,15 @@ use tempfile::tempdir;
 use baldric::agentapi::{AgentDispatcher, DispatchResult};
 use baldric::config::load_config;
 use baldric::daemon::{ensure_git_info_exclude, prune_stale_handoffs, BaldricDaemon};
+use baldric::discord::{DiscordEvent, DiscordTransport};
 use baldric::ingest::{run_deterministic_ingest, IngestSource, SourceCollectResult};
 use baldric::local_llm::LocalLlamaTransport;
-use baldric::memory::{create_task, parse_task_file, write_topic, CreateTaskOpts};
+use baldric::memory::{create_task, parse_task_file, scan_dream_deltas, write_topic, CreateTaskOpts};
+use baldric::route::RouteId;
 use baldric::telegram::{SlidingWindowRateLimiter, TelegramTransport};
 
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 type SentMessage = (String, Option<Value>, Option<i64>);
 
@@ -1475,4 +1478,321 @@ fn token_usage_multi_turn_harvest_tier0_command_and_html_report() {
     assert_eq!(resp_api["windows"]["d7"]["totals"]["input_tokens"], 10900);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     handle.join().unwrap();
+}
+
+#[derive(Default)]
+struct RecordingDiscordState {
+    incoming: Vec<DiscordEvent>,
+    sent_messages: Vec<(String, String, Option<Value>)>,
+    renamed_threads: Vec<(String, String)>,
+    acked_interactions: Vec<(String, String)>,
+    created_threads: Vec<(String, String)>,
+    seq: u64,
+}
+
+struct RecordingDiscord {
+    state: Arc<Mutex<RecordingDiscordState>>,
+    rate_limiter: SlidingWindowRateLimiter,
+}
+
+impl RecordingDiscord {
+    fn new() -> (Self, Arc<Mutex<RecordingDiscordState>>) {
+        let state = Arc::new(Mutex::new(RecordingDiscordState::default()));
+        (
+            Self {
+                state: Arc::clone(&state),
+                rate_limiter: SlidingWindowRateLimiter::new(100, 1.0),
+            },
+            state,
+        )
+    }
+}
+
+impl DiscordTransport for RecordingDiscord {
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn allow_send(&mut self) -> bool {
+        self.rate_limiter.allow()
+    }
+    fn start_gateway(&mut self, _stop_flag: Arc<std::sync::atomic::AtomicBool>) {}
+    fn stop_gateway(&mut self) {}
+    fn drain_events(&mut self) -> Vec<DiscordEvent> {
+        let mut st = self.state.lock().unwrap();
+        std::mem::take(&mut st.incoming)
+    }
+    fn send_message(
+        &self,
+        channel_id: &str,
+        text: &str,
+        components: Option<&Value>,
+    ) -> Result<Option<String>> {
+        let mut st = self.state.lock().unwrap();
+        st.seq += 1;
+        let id = format!("dcmsg-{}", st.seq);
+        st.sent_messages
+            .push((channel_id.to_string(), text.to_string(), components.cloned()));
+        Ok(Some(id))
+    }
+    fn send_file(
+        &self,
+        channel_id: &str,
+        file_path: &Path,
+        caption: &str,
+        components: Option<&Value>,
+    ) -> Result<Option<String>> {
+        self.send_message(
+            channel_id,
+            &format!("[file:{}] {caption}", file_path.display()),
+            components,
+        )
+    }
+    fn download_attachment(
+        &self,
+        _url: &str,
+        dest_dir: &Path,
+        suggested_name: Option<&str>,
+    ) -> Result<std::path::PathBuf> {
+        fs::create_dir_all(dest_dir)?;
+        let p = dest_dir.join(suggested_name.unwrap_or("dc-att.txt"));
+        fs::write(&p, b"discord attachment")?;
+        Ok(p)
+    }
+    fn ack_interaction(
+        &self,
+        interaction_id: &str,
+        _interaction_token: &str,
+        updated_content: &str,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .acked_interactions
+            .push((interaction_id.to_string(), updated_content.to_string()));
+    }
+    fn rename_thread(&self, thread_id: &str, new_name: &str) -> Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .renamed_threads
+            .push((thread_id.to_string(), new_name.to_string()));
+        Ok(())
+    }
+    fn create_thread(
+        &self,
+        parent_channel_id: &str,
+        name: &str,
+        _initial_message: Option<&str>,
+    ) -> Result<String> {
+        let mut st = self.state.lock().unwrap();
+        st.seq += 1;
+        let tid = format!("900000{}", st.seq);
+        st.created_threads
+            .push((parent_channel_id.to_string(), name.to_string()));
+        Ok(tid)
+    }
+    fn fetch_messages_after(
+        &self,
+        _channel_id: &str,
+        _after_message_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn discord_space_inheritance_worker_patch_through_approval_rename_and_dreaming() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = load_config(Some(tmp.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.discord_enabled = true;
+    cfg.debounce_sec = 0.0;
+    cfg.save().unwrap();
+
+    let (dc_transport, dc_state) = RecordingDiscord::new();
+    let mut daemon = BaldricDaemon::new(
+        cfg.clone(),
+        RecordingTelegram::new(),
+        FakeDispatcher::default(),
+        false,
+    )
+    .unwrap()
+    .with_discord(dc_transport);
+
+    // 1) Bind Discord Forum/Text Space channel `dc:100001` to topic `home` via Tier-0 /bind (0 LLM tokens!)
+    dc_state
+        .lock()
+        .unwrap()
+        .incoming
+        .push(DiscordEvent::MessageCreate {
+            message_id: "m1".into(),
+            channel_id: "100001".into(),
+            parent_id: None,
+            thread_name: Some("home".into()),
+            guild_id: Some("g1".into()),
+            author_id: "u1".into(),
+            content: "/bind home".into(),
+            attachments: Vec::new(),
+            timestamp: Some("2026-12-14T10:00:00Z".into()),
+        });
+    daemon.tick(Some(0)).unwrap();
+    assert!(daemon.dispatcher.new_calls.is_empty(), "/bind must spend 0 LLM calls");
+    assert!(
+        dc_state
+            .lock()
+            .unwrap()
+            .sent_messages
+            .iter()
+            .any(|(ch, txt, _)| ch == "100001" && txt.contains("topics/home.md")),
+        "Discord reply should confirm topic binding in channel 100001"
+    );
+    assert!(
+        daemon.telegram.sent_messages.borrow().is_empty(),
+        "Discord reply must NOT leak into Telegram"
+    );
+
+    // 2) Send a message inside a brand-new child Thread `dc:200002` under Space `100001`
+    dc_state
+        .lock()
+        .unwrap()
+        .incoming
+        .push(DiscordEvent::MessageCreate {
+            message_id: "m2".into(),
+            channel_id: "200002".into(),
+            parent_id: Some("100001".into()),
+            thread_name: Some("Boiler service".into()),
+            guild_id: Some("g1".into()),
+            author_id: "u1".into(),
+            content: "Remember to service the heating boiler every October".into(),
+            attachments: Vec::new(),
+            timestamp: Some("2026-12-14T10:01:00Z".into()),
+        });
+    daemon.tick(Some(0)).unwrap();
+
+    // Verify child thread materialized in chat_routes inheriting topic_slug="home"
+    let child_route = daemon.db.get_chat_route("dc:200002").unwrap().unwrap();
+    assert_eq!(child_route.surface, "discord");
+    assert_eq!(child_route.parent_id, "100001");
+    assert_eq!(child_route.kind, "topic");
+    assert_eq!(child_route.topic_slug, "home");
+    assert_eq!(child_route.title, "Boiler service");
+
+    // Verify Overseer received Discord route_id + inherited topic
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    let overseer_prompt = daemon.dispatcher.new_calls[0]["prompt"].as_str().unwrap();
+    assert!(overseer_prompt.contains("thread_id=dc:200002 (Boiler service)"));
+    assert!(overseer_prompt.contains("topic=topics/home.md"));
+
+    // Verify Dreamer picks up the Discord thread message for topics/home.md
+    let deltas = scan_dream_deltas(&cfg.paths(), &daemon.db, &cfg).unwrap();
+    assert!(
+        deltas.topic_thread_messages.iter().any(|m| {
+            m.get("topic_slug").and_then(|v| v.as_str()) == Some("home")
+                && m.get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .contains("heating boiler")
+        }),
+        "Dreamer should capture Discord topic-bound thread messages"
+    );
+
+    // 3) Rename thread via Tier-0 `/rename Boiler service (2026)` (0 LLM calls)
+    let calls_before_rename = daemon.dispatcher.new_calls.len() + daemon.dispatcher.send_calls.len();
+    dc_state
+        .lock()
+        .unwrap()
+        .incoming
+        .push(DiscordEvent::MessageCreate {
+            message_id: "m3".into(),
+            channel_id: "200002".into(),
+            parent_id: Some("100001".into()),
+            thread_name: Some("Boiler service".into()),
+            guild_id: Some("g1".into()),
+            author_id: "u1".into(),
+            content: "/rename Boiler service (2026)".into(),
+            attachments: Vec::new(),
+            timestamp: Some("2026-12-14T10:02:00Z".into()),
+        });
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(
+        daemon.dispatcher.new_calls.len() + daemon.dispatcher.send_calls.len(),
+        calls_before_rename
+    );
+    assert_eq!(
+        dc_state.lock().unwrap().renamed_threads,
+        vec![("200002".to_string(), "Boiler service (2026)".to_string())]
+    );
+    assert_eq!(
+        daemon.db.get_chat_route("dc:200002").unwrap().unwrap().title,
+        "Boiler service (2026)"
+    );
+
+    // 4) Approval outbox delivery with Discord Components + button click Interaction -> resumes Worker
+    let task = baldric::memory::create_task_with_route(
+        &cfg.paths(),
+        &CreateTaskOpts {
+            title: "Book boiler technician",
+            body: "# Book boiler technician\n\n## Goal\nSchedule service.\n",
+            slug: Some("20261214-boiler-tech"),
+            complexity: "standard",
+            model_tier: "flash",
+            thread_id: None,
+            waiting_on: "approval: send email",
+            next_check: "",
+            verification_steps: vec![],
+        },
+        Some(&RouteId::discord("200002")),
+    )
+    .unwrap();
+    assert_eq!(task.route_id(), Some(RouteId::discord("200002")));
+
+    let meta = json!({"route_id": "dc:200002", "thread_id": "dc:200002"});
+    let oid = daemon
+        .db
+        .enqueue_outbox_on_channel(
+            "discord",
+            "Approve sending email to boiler technician?",
+            "approval",
+            Some(&task.slug),
+            Some("dc-appr-1"),
+            Some(&meta),
+        )
+        .unwrap()
+        .unwrap();
+    daemon.drain_outbox().unwrap();
+    {
+        let st = dc_state.lock().unwrap();
+        let appr_msg = st
+            .sent_messages
+            .iter()
+            .find(|(ch, txt, _)| ch == "200002" && txt.contains("boiler technician"))
+            .expect("approval message delivered to Discord thread 200002");
+        let comp = appr_msg.2.as_ref().expect("Discord approval must include button components");
+        assert_eq!(comp[0]["components"][0]["custom_id"], format!("approve:{}", task.slug));
+        assert!(oid > 0);
+    }
+
+    // Simulate Ruben clicking Approve button in Discord
+    dc_state
+        .lock()
+        .unwrap()
+        .incoming
+        .push(DiscordEvent::InteractionButton {
+            interaction_id: "int-1".into(),
+            interaction_token: "tok-1".into(),
+            channel_id: "200002".into(),
+            guild_id: Some("g1".into()),
+            user_id: "u1".into(),
+            custom_id: format!("approve:{}", task.slug),
+            message_content: "Approve sending email to boiler technician?".into(),
+        });
+    daemon.tick(Some(0)).unwrap();
+    {
+        let st = dc_state.lock().unwrap();
+        assert_eq!(st.acked_interactions.len(), 1);
+        assert!(st.acked_interactions[0].1.contains("Approved 20261214-boiler-tech"));
+    }
+    let updated_task = parse_task_file(&task.path).unwrap();
+    assert_eq!(updated_task.status(), "in_progress");
 }

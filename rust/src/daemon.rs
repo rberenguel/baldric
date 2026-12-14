@@ -924,7 +924,8 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
 - `/p0 <L-001>` .. `/p3 <L-001>` — reprioritize item (0 tokens)\n\
 - `/projects` — active ~/code projects & Antigravity threads (0 tokens)\n\
 - `/threads` — list bound Telegram/Discord routes (0 tokens)\n\
-- `/thread <repo|topic:slug|name>` — create a Telegram thread (binds repo if tracked, else binds memory topic)\n\
+- `/thread <repo|topic:slug|name>` — create a Telegram thread or Discord thread in the current space\n\
+- `/rename <new title>` — rename current Discord thread (0 tokens)\n\
 - `/bind <repo|topic:slug|name>` / `/unbind` — bind or unbind current channel/thread (0 tokens)\n\
 - `/reset` (or `/new`) — start a fresh conversation context for this thread (0 tokens)\n\
 - `/repo <name> [--new] <ask>` — send an instruction to another repo's workspace\n\
@@ -1077,6 +1078,105 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                         )?;
                     }
                 }
+                return Ok(0);
+            }
+        }
+
+        if cmd_word == "/thread" && has_args && msg.surface == ChatSurface::Discord {
+            let arg = text
+                .split_once(char::is_whitespace)
+                .map(|x| x.1.trim())
+                .unwrap_or("");
+            if !arg.is_empty() {
+                let parent_channel = route.channel_id();
+                let parent_route_row = self.db.get_chat_route(&route.canonical())?;
+                let (kind, repo_name, topic_slug, project_id, model_override) =
+                    if let Some(pr) = parent_route_row.as_ref().filter(|p| p.kind != "general") {
+                        (
+                            pr.kind.clone(),
+                            pr.repo_name.clone(),
+                            pr.topic_slug.clone(),
+                            pr.project_id.clone(),
+                            pr.model_override.clone(),
+                        )
+                    } else {
+                        (
+                            "general".to_string(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        )
+                    };
+                let greeting = if kind == "topic" && !topic_slug.is_empty() {
+                    format!("Thread opened in **`topics/{topic_slug}.md`**.")
+                } else if kind == "repo" && !repo_name.is_empty() {
+                    format!("Thread opened for repo **`{repo_name}`**.")
+                } else {
+                    format!("Thread **{arg}** ready.")
+                };
+                match self
+                    .discord
+                    .create_thread(parent_channel, arg, Some(&greeting))
+                {
+                    Ok(new_tid) => {
+                        let child_route = RouteId::discord(&new_tid);
+                        self.db.upsert_chat_route(
+                            &child_route,
+                            parent_channel,
+                            arg,
+                            &kind,
+                            &repo_name,
+                            &topic_slug,
+                            &project_id,
+                            "",
+                            &model_override,
+                        )?;
+                        let confirm = format!("Created Discord thread **{arg}** (`{child_route}`).");
+                        self.enqueue_outbox_for_route(
+                            route,
+                            &confirm,
+                            "message",
+                            None,
+                            Some(cmd_dedup),
+                        )?;
+                    }
+                    Err(e) => {
+                        self.enqueue_outbox_for_route(
+                            route,
+                            &format!("Could not create Discord thread `{arg}`: {e}"),
+                            "message",
+                            None,
+                            Some(cmd_dedup),
+                        )?;
+                    }
+                }
+                return Ok(0);
+            }
+        }
+
+        if cmd_word == "/rename" && has_args {
+            let new_name = text
+                .split_once(char::is_whitespace)
+                .map(|x| x.1.trim())
+                .unwrap_or("");
+            if !new_name.is_empty() {
+                let reply = match msg.surface {
+                    ChatSurface::Discord => {
+                        match self.discord.rename_thread(route.channel_id(), new_name) {
+                            Ok(()) => {
+                                let _ = self.db.update_chat_route_title(route, new_name);
+                                format!("Renamed thread to **{new_name}**.")
+                            }
+                            Err(e) => format!("Could not rename Discord thread: {e}"),
+                        }
+                    }
+                    ChatSurface::Telegram => {
+                        let _ = self.db.update_chat_route_title(route, new_name);
+                        format!("Updated local title for `{route}` to **{new_name}** (rename the Telegram topic in-app to update its UI header).")
+                    }
+                };
+                self.enqueue_outbox_for_route(route, &reply, "message", None, Some(cmd_dedup))?;
                 return Ok(0);
             }
         }
