@@ -196,6 +196,39 @@ pub fn approval_components(task_slug: &str, outbox_id: Option<i64>) -> Value {
     }])
 }
 
+/// URL-encode a Discord emoji for reaction endpoints (`/reactions/{emoji}/@me`).
+///
+/// Accepts Unicode emoji (e.g. `👍`, `👀`, `✅`), custom guild emoji in `name:id` form,
+/// or Discord's markup form `<:name:id>` / `<a:name:id>`.
+pub fn encode_discord_emoji(emoji: &str) -> Result<String> {
+    let trimmed = emoji.trim();
+    if trimmed.is_empty() {
+        bail!("Discord reaction emoji cannot be empty");
+    }
+    let normalized = if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        inner
+            .strip_prefix("a:")
+            .or_else(|| inner.strip_prefix(':'))
+            .unwrap_or(inner)
+            .trim()
+    } else {
+        trimmed
+    };
+    if normalized.is_empty() {
+        bail!("Discord reaction emoji cannot be empty");
+    }
+    let mut out = String::with_capacity(normalized.len() * 3);
+    for b in normalized.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug)]
 pub struct DiscordHttpError {
     pub code: u16,
@@ -255,6 +288,8 @@ pub trait DiscordTransport {
         after_message_id: &str,
         limit: usize,
     ) -> Result<Vec<Value>>;
+    fn add_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()>;
+    fn remove_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()>;
 }
 
 /// No-op Discord transport used when Discord is disabled or in Telegram-only tests.
@@ -317,6 +352,12 @@ impl DiscordTransport for NullDiscordTransport {
         _limit: usize,
     ) -> Result<Vec<Value>> {
         Ok(Vec::new())
+    }
+    fn add_reaction(&self, _channel_id: &str, _message_id: &str, _emoji: &str) -> Result<()> {
+        Ok(())
+    }
+    fn remove_reaction(&self, _channel_id: &str, _message_id: &str, _emoji: &str) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -407,7 +448,9 @@ impl DiscordClient {
             let req = match http_method {
                 "GET" => ureq::get(&url),
                 "POST" => ureq::post(&url),
+                "PUT" => ureq::put(&url),
                 "PATCH" => ureq::patch(&url),
+                "DELETE" => ureq::delete(&url),
                 _ => ureq::post(&url),
             }
             .timeout(Duration::from_secs(timeout_sec))
@@ -1197,6 +1240,36 @@ impl DiscordTransport for DiscordClient {
         let v = self.request_json("GET", &path, None, 15)?;
         Ok(v.as_array().cloned().unwrap_or_default())
     }
+
+    fn add_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
+        if !self.enabled() {
+            bail!("Discord client not configured");
+        }
+        let cid = channel_id.trim();
+        let mid = message_id.trim();
+        if cid.is_empty() || mid.is_empty() {
+            bail!("Discord add_reaction requires non-empty channel_id and message_id");
+        }
+        let encoded = encode_discord_emoji(emoji)?;
+        let path = format!("/channels/{cid}/messages/{mid}/reactions/{encoded}/@me");
+        let _ = self.request_json("PUT", &path, None, 15)?;
+        Ok(())
+    }
+
+    fn remove_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
+        if !self.enabled() {
+            bail!("Discord client not configured");
+        }
+        let cid = channel_id.trim();
+        let mid = message_id.trim();
+        if cid.is_empty() || mid.is_empty() {
+            bail!("Discord remove_reaction requires non-empty channel_id and message_id");
+        }
+        let encoded = encode_discord_emoji(emoji)?;
+        let path = format!("/channels/{cid}/messages/{mid}/reactions/{encoded}/@me");
+        let _ = self.request_json("DELETE", &path, None, 15)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1231,5 +1304,23 @@ mod tests {
         let ob = approval_components(&huge_slug, Some(99));
         assert_eq!(ob[0]["components"][0]["custom_id"], "approve_ob:99");
         assert_eq!(ob[0]["components"][1]["custom_id"], "reject_ob:99");
+    }
+
+    #[test]
+    fn discord_emoji_url_encoding_handles_unicode_and_custom() {
+        assert_eq!(encode_discord_emoji("👍").unwrap(), "%F0%9F%91%8D");
+        assert_eq!(encode_discord_emoji(" 👀 ").unwrap(), "%F0%9F%91%80");
+        assert_eq!(encode_discord_emoji("❤️").unwrap(), "%E2%9D%A4%EF%B8%8F");
+        assert_eq!(
+            encode_discord_emoji("<:baldric:1234567890>").unwrap(),
+            "baldric:1234567890"
+        );
+        assert_eq!(
+            encode_discord_emoji("<a:spin:9876543210>").unwrap(),
+            "spin:9876543210"
+        );
+        assert_eq!(encode_discord_emoji("custom_ok:42").unwrap(), "custom_ok:42");
+        assert!(encode_discord_emoji("   ").is_err());
+        assert!(encode_discord_emoji("<>").is_err());
     }
 }

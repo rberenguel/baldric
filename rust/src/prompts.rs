@@ -148,8 +148,12 @@ fn bullet_allowed_for_role(section_lower: &str, bullet_lower: &str, role: Prompt
         return role != PromptRole::RepoWorker;
     }
 
-    // 9. Telegram / start-quiet rules -> internal Baldric roles, not external RepoWorker.
-    if bullet_lower.contains("start quiet") || bullet_lower.contains("telegram") {
+    // 9. Telegram / Discord / start-quiet rules -> internal Baldric roles, not external RepoWorker.
+    if bullet_lower.contains("start quiet")
+        || bullet_lower.contains("telegram")
+        || bullet_lower.contains("discord")
+        || bullet_lower.contains("reaction")
+    {
         return role != PromptRole::RepoWorker;
     }
 
@@ -365,6 +369,15 @@ fn format_intake_events(events: &[Event]) -> (Vec<String>, Vec<String>, Vec<Stri
                 extra.push_str(&format!(" | thread_id={tid_tag}"));
             }
         }
+        if let Some(mid) = ev
+            .payload
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            extra.push_str(&format!(" | message_id={mid}"));
+        }
         if let Some(tslug) = ev
             .payload
             .get("topic_slug")
@@ -478,7 +491,7 @@ pub fn build_intake_followup_prompt(
 ## New Events\n\
 {batch}\n\
 {new_topics_section}{pointers_section}\n\
-Handle using your established Baldric Intake rules (always match each reply's `--thread <tid>` to the event's `thread_id`; stay quiet if nothing needs reporting) and close cleanly with:\n\
+Handle using your established Baldric Intake rules (always match each reply's `--thread <tid>` to the event's `thread_id`; on Discord `dc:...`, prefer `{baldric_bin} react --thread <dc:...> [--message-id <mid>] 👍` for simple acks and `👀` when investigating; stay quiet if nothing needs reporting) and close cleanly with:\n\
 `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
         batch = formatted_events.join("\n"),
     )
@@ -542,6 +555,7 @@ CLI helper: `{baldric_bin}`\n\n\
 ## Your Job (Switchboard Operator — Stay Thin, Delegate Real Work!)
 1. Triage the batch — keep this persistent Overseer clean and free of minutiae:
    - **Threaded Mode:** Always match each reply's `--thread <tid>` (and every `task create --thread <tid>` / `dispatch --thread <tid>` / `repo-dispatch --thread <tid>`) to the incoming event's `thread_id=<tid>`. If an event carries `topic=topics/<slug>.md`, treat that topic as context and file `#direct` updates into `<slug>` via `{baldric_bin} topic write <slug> ...`.
+   - **Discord Reactions (`dc:...` threads):** For simple acknowledgements on Discord where a text reply would be noisy, react with `{baldric_bin} react --thread <dc:...> [--message-id <mid>] 👍` instead of sending a verbose message. When work is dispatched or being investigated, use `👀` (note: `baldricd` automatically adds `👀` when dispatching a Discord Worker or repo task, so skip redundant \"Sent to `<repo>`...\" text acks on Discord).
    - **Handle directly ONLY instant, zero-bloat actions:** quick conversational replies from already-loaded context, direct preference updates (`#direct`), Action Ledger adds/updates (`{baldric_bin} ledger add|done|snooze ...`), and reminder timers (`{baldric_bin} timer followup --in <dur> --mode remind ...`).
    - **Delegate ALL real work to isolated Workers (do NOT bloat this Overseer with raw Gmail/iCloud reads, Calendar dumps, file/code reading, Pandoc builds, or diagram scripts):**
      - **Tracked repos (`tsuba`, `bonsai`, `mondrian`, etc.):** `{baldric_bin} repo-dispatch <repo> \"<clear, self-contained ask>\" [--new] [--thread <tid>] [--file <path>]...` (always pass local files/Telegram `attachments` via `--file <path>` so Baldric stages them into `.baldric-handoff/`). Send a 1-line ack (`{baldric_bin} send [--thread <tid>] \"Sent to <repo>...\"`).
@@ -595,9 +609,17 @@ pub fn build_worker_followup_prompt(
     let tid_note = route
         .map(|r| format!(" ({})", r.display_label()))
         .unwrap_or_default();
+    let mid_note = ev
+        .payload
+        .get("message_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|mid| format!(" | message_id={mid}"))
+        .unwrap_or_default();
 
     format!(
-        "[Patched-through {surface_name} follow-up for task `{task_slug}`{tid_note} | run `{run_id}`]\n\n\
+        "[Patched-through {surface_name} follow-up for task `{task_slug}`{tid_note}{mid_note} | run `{run_id}`]\n\n\
 User message:\n{text}{att_str}\n\n\
 If this is a follow-up within your task scope, handle it and report back via `{baldric_bin} report {task_slug} --status <done|approval|blocked> --run-id {run_id} \"<concise summary>\"`.\n\
 If this is OUTSIDE your task scope (e.g. a baldric/intake bug, another repo, or a separate request needing the Overseer), escalate up to the Overseer immediately:\n\

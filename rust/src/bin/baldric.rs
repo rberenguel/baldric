@@ -13,7 +13,7 @@ use baldric::db::{
     format_iso, parse_iso, utc_now, utc_now_iso, BaldricDB, LedgerUpdate, NewLedgerItem,
     ProjectStateUpdate,
 };
-use baldric::discord::{DiscordClient, DiscordTransport};
+use baldric::discord::{encode_discord_emoji, DiscordClient, DiscordTransport};
 use baldric::imap_mail::{build_icloud_client, sync_icloud_mail, ImapMailClient};
 use baldric::hygiene::{cleanup_stale_conversations, ConvCleanupOpts};
 use baldric::ingest::{
@@ -100,6 +100,22 @@ enum Cmd {
         /// Target route / thread (`<tid>`, `tg:<tid>`, or `dc:<channel_or_thread_id>`)
         #[arg(long)]
         thread: Option<String>,
+    },
+    /// React to a Discord message with an emoji (delivered via baldricd outbox)
+    React {
+        /// Emoji to react with (Unicode like 👍 or 👀, or custom name:id)
+        emoji: String,
+        /// Target Discord route / thread (`dc:<channel_or_thread_id>`)
+        #[arg(long)]
+        thread: String,
+        /// Specific Discord message_id to react to (defaults to latest inbound message in that route)
+        #[arg(long)]
+        message_id: Option<String>,
+        /// Remove our bot's reaction instead of adding it
+        #[arg(long)]
+        remove: bool,
+        #[arg(long)]
+        dedup_key: Option<String>,
     },
     /// Re-queue failed outbox messages for delivery
     OutboxRetry {
@@ -987,6 +1003,59 @@ fn main() -> Result<()> {
                 "file_path": file_str,
                 "thread_id": parsed_route.as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
                 "route_id": parsed_route.as_ref().map(|r| r.canonical()),
+            }))?;
+        }
+
+        Cmd::React {
+            emoji,
+            thread,
+            message_id,
+            remove,
+            dedup_key,
+        } => {
+            init_state(&cfg, &db)?;
+            let parsed_route = RouteId::parse(&thread)?;
+            if parsed_route.surface() != baldric::route::ChatSurface::Discord {
+                bail!("baldric react currently only supports Discord routes (dc:<channel_or_thread_id>)");
+            }
+            let clean_emoji = emoji.trim();
+            let _ = encode_discord_emoji(clean_emoji)?;
+            let resolved_mid = match message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(mid) => mid.to_string(),
+                None => db
+                    .latest_message_id_for_route(&parsed_route)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "No recent Discord message_id found for {}; pass --message-id <id>",
+                            parsed_route.canonical()
+                        )
+                    })?,
+            };
+            let mut meta_map = serde_json::Map::new();
+            meta_map.insert("route_id".into(), Value::String(parsed_route.canonical()));
+            meta_map.insert("thread_id".into(), parsed_route.to_thread_json());
+            meta_map.insert("message_id".into(), Value::String(resolved_mid.clone()));
+            let kind = if remove { "reaction_remove" } else { "reaction" };
+            let oid = db.enqueue_outbox_on_channel(
+                "discord",
+                clean_emoji,
+                kind,
+                None,
+                dedup_key.as_deref(),
+                Some(&Value::Object(meta_map)),
+            )?;
+            print_json(&json!({
+                "outbox_id": oid,
+                "deduplicated": oid.is_none(),
+                "channel": "discord",
+                "kind": kind,
+                "route_id": parsed_route.canonical(),
+                "message_id": resolved_mid,
+                "emoji": clean_emoji,
             }))?;
         }
 

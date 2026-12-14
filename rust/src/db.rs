@@ -2896,6 +2896,45 @@ impl BaldricDB {
         Ok(())
     }
 
+    /// Resolve the latest known inbound `message_id` for a chat route.
+    /// Checks `chat_routes.last_message_id` first, then falls back to the most recent
+    /// event in `events` matching `route_id` (covering unbound Discord channels/threads).
+    pub fn latest_message_id_for_route(
+        &self,
+        route: &crate::route::RouteId,
+    ) -> Result<Option<String>> {
+        let canonical = route.canonical();
+        let conn = self.connect()?;
+        let from_route: Option<String> = conn
+            .query_row(
+                "SELECT last_message_id FROM chat_routes WHERE route_id = ?1",
+                params![canonical],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if from_route.is_some() {
+            return Ok(from_route);
+        }
+        let from_events: Option<String> = conn
+            .query_row(
+                "SELECT CAST(json_extract(payload_json, '$.message_id') AS TEXT)
+                 FROM events
+                 WHERE json_extract(payload_json, '$.route_id') = ?1
+                   AND json_extract(payload_json, '$.message_id') IS NOT NULL
+                   AND CAST(json_extract(payload_json, '$.message_id') AS TEXT) != ''
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![canonical],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(from_events)
+    }
+
     // --- Telegram Threads (Legacy Wrapper — Mirrored to chat_routes) ---
 
     #[allow(clippy::too_many_arguments)]

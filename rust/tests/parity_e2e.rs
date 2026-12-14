@@ -1502,6 +1502,8 @@ struct RecordingDiscordState {
     renamed_threads: Vec<(String, String)>,
     acked_interactions: Vec<(String, String)>,
     created_threads: Vec<(String, String)>,
+    added_reactions: Vec<(String, String, String)>,
+    removed_reactions: Vec<(String, String, String)>,
     seq: u64,
 }
 
@@ -1613,6 +1615,22 @@ impl DiscordTransport for RecordingDiscord {
         _limit: usize,
     ) -> Result<Vec<Value>> {
         Ok(Vec::new())
+    }
+    fn add_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
+        self.state.lock().unwrap().added_reactions.push((
+            channel_id.to_string(),
+            message_id.to_string(),
+            emoji.to_string(),
+        ));
+        Ok(())
+    }
+    fn remove_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
+        self.state.lock().unwrap().removed_reactions.push((
+            channel_id.to_string(),
+            message_id.to_string(),
+            emoji.to_string(),
+        ));
+        Ok(())
     }
 }
 
@@ -2221,4 +2239,148 @@ fn dreamer_conversation_hygiene_archives_stale_and_protects_active() {
     assert_eq!(summary.interactive_archived, 1);
     assert_eq!(disp2.deleted_convs, vec!["conv-auto-del".to_string()]);
     assert_eq!(disp2.archived_convs, vec!["conv-inter-del-test".to_string()]);
+}
+
+#[test]
+fn discord_reactions_message_id_persistence_routing_prompt_and_auto_eyes() {
+    use baldric::prompts::{build_intake_prompt, filter_preferences_for_role, PromptRole};
+
+    let tmp = tempdir().unwrap();
+    let mut cfg = load_config(Some(tmp.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.discord_enabled = true;
+    cfg.debounce_sec = 0.0;
+    cfg.save().unwrap();
+
+    let (dc, dc_state) = RecordingDiscord::new();
+    let mut daemon = BaldricDaemon::new(
+        cfg.clone(),
+        RecordingTelegram::new(),
+        FakeDispatcher::default(),
+        false,
+    )
+    .unwrap()
+    .with_discord(dc);
+
+    // 1. Bind a Discord Space to repo `baldric` so child threads inherit it.
+    let space_route = RouteId::discord("777000111");
+    daemon
+        .db
+        .upsert_chat_route(
+            &space_route,
+            "",
+            "baldric-space",
+            "repo",
+            "baldric",
+            "",
+            "proj-baldric",
+            "",
+            "",
+        )
+        .unwrap();
+
+    // 2. Unbound Discord channel message -> should surface message_id in intake prompt & resolve via events fallback
+    dc_state.lock().unwrap().incoming.push(DiscordEvent::MessageCreate {
+        message_id: "990001".into(),
+        channel_id: "888000111".into(),
+        parent_id: None,
+        thread_name: Some("general".into()),
+        guild_id: Some("1".into()),
+        author_id: "u1".into(),
+        content: "Noted, thanks!".into(),
+        attachments: vec![],
+        timestamp: Some("2026-12-14T18:00:00Z".into()),
+    });
+    daemon.poll_discord().unwrap();
+
+    let unbound_route = RouteId::discord("888000111");
+    assert_eq!(
+        daemon.db.latest_message_id_for_route(&unbound_route).unwrap().as_deref(),
+        Some("990001")
+    );
+    let pending_evs = daemon.db.list_events(Some("pending"), 10).unwrap();
+    assert_eq!(pending_evs.len(), 1);
+    let intake_prompt = build_intake_prompt(&cfg, &daemon.db, "run-react-test", &pending_evs);
+    assert!(intake_prompt.contains("thread_id=dc:888000111 (general)"));
+    assert!(intake_prompt.contains("message_id=990001"));
+    assert!(intake_prompt.contains("baldric react"));
+
+    // 3. Explicit outbox reaction (👍) defaulting to latest message_id when omitted from meta, plus explicit removal (👀)
+    daemon
+        .db
+        .enqueue_outbox_on_channel(
+            "discord",
+            "👍",
+            "reaction",
+            None,
+            None,
+            Some(&json!({"route_id": "dc:888000111", "thread_id": "dc:888000111"})),
+        )
+        .unwrap();
+    daemon
+        .db
+        .enqueue_outbox_on_channel(
+            "discord",
+            "👀",
+            "reaction_remove",
+            None,
+            None,
+            Some(&json!({"route_id": "dc:888000111", "thread_id": "dc:888000111", "message_id": "990001"})),
+        )
+        .unwrap();
+    let sent = daemon.drain_outbox().unwrap();
+    assert_eq!(sent, 2);
+    {
+        let st = dc_state.lock().unwrap();
+        assert_eq!(
+            st.added_reactions,
+            vec![("888000111".to_string(), "990001".to_string(), "👍".to_string())]
+        );
+        assert_eq!(
+            st.removed_reactions,
+            vec![("888000111".to_string(), "990001".to_string(), "👀".to_string())]
+        );
+    }
+    // Reactions must NOT spam reported.md
+    let reported_txt = fs::read_to_string(cfg.paths().reported_file()).unwrap_or_default();
+    assert!(!reported_txt.contains("👍"));
+
+    // 4. Child thread under bound repo Space: first message materializes chat_route, persists last_message_id,
+    //    and repo_dispatch automatically enqueues & delivers 👀 on that message!
+    dc_state.lock().unwrap().incoming.push(DiscordEvent::MessageCreate {
+        message_id: "990002".into(),
+        channel_id: "777000222".into(),
+        parent_id: Some("777000111".into()),
+        thread_name: Some("fix-reactions".into()),
+        guild_id: Some("1".into()),
+        author_id: "u1".into(),
+        content: "Please add reaction support".into(),
+        attachments: vec![],
+        timestamp: Some("2026-12-14T18:01:00Z".into()),
+    });
+    // Mark earlier pending intake event done so tick dispatches the repo_dispatch event cleanly
+    let _ = daemon.db.claim_pending_events("run-skip", None, &[], 10).unwrap();
+    let rep = daemon.tick(Some(0)).unwrap();
+    assert!(rep.dispatched_run.is_some());
+
+    let child_route = RouteId::discord("777000222");
+    let saved_child = daemon.db.get_chat_route(&child_route.canonical()).unwrap().unwrap();
+    assert_eq!(saved_child.last_message_id, "990002");
+
+    // Next drain_outbox delivers the auto-👀 reaction
+    daemon.drain_outbox().unwrap();
+    {
+        let st = dc_state.lock().unwrap();
+        assert!(st.added_reactions.contains(&(
+            "777000222".to_string(),
+            "990002".to_string(),
+            "👀".to_string()
+        )));
+    }
+
+    // 5. Preferences filter keeps Discord reaction rules for Overseer/Worker, excludes for RepoWorker
+    let sample_prefs = "## Communication\n- Discord reactions: prefer emoji reactions (`👍`, `👀`). #direct\n";
+    assert!(filter_preferences_for_role(sample_prefs, PromptRole::Overseer).contains("Discord reactions"));
+    assert!(filter_preferences_for_role(sample_prefs, PromptRole::Worker).contains("Discord reactions"));
+    assert!(!filter_preferences_for_role(sample_prefs, PromptRole::RepoWorker).contains("Discord reactions"));
 }

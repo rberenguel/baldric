@@ -1769,6 +1769,9 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 msg.parent_route.as_ref(),
                 msg.thread_name.as_deref(),
             )? {
+                if let Some(mid) = msg.message_id.as_deref() {
+                    let _ = self.db.update_chat_route_last_message_id(route, mid);
+                }
                 if !th.title.is_empty() {
                     thread_title = Some(th.title.clone());
                 }
@@ -2807,6 +2810,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 }
             }
         }
+        self.auto_react_eyes_for_event(route.as_ref(), ev);
         let wmeta = json!({
             "task_slug": task_slug,
             "route_id": route.as_ref().map(|r| r.canonical()),
@@ -3005,6 +3009,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             return Ok(None);
         }
 
+        self.auto_react_eyes_for_event(route.as_ref(), ev);
         let active_cid = if !res.conversation_id.is_empty() {
             res.conversation_id.clone()
         } else {
@@ -3589,6 +3594,55 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         Ok(Some(run_id))
     }
 
+    fn enqueue_discord_reaction(
+        &self,
+        route: &RouteId,
+        message_id: &str,
+        emoji: &str,
+        dedup_key: Option<&str>,
+    ) -> Result<()> {
+        if route.surface() != ChatSurface::Discord || message_id.trim().is_empty() {
+            return Ok(());
+        }
+        let mut meta = serde_json::Map::new();
+        meta.insert("route_id".into(), Value::String(route.canonical()));
+        meta.insert("thread_id".into(), route.to_thread_json());
+        meta.insert(
+            "message_id".into(),
+            Value::String(message_id.trim().to_string()),
+        );
+        let _ = self.db.enqueue_outbox_on_channel(
+            "discord",
+            emoji.trim(),
+            "reaction",
+            None,
+            dedup_key,
+            Some(&Value::Object(meta)),
+        )?;
+        Ok(())
+    }
+
+    fn auto_react_eyes_for_event(&self, route: Option<&RouteId>, ev: &Event) {
+        let Some(r) = route else {
+            return;
+        };
+        if r.surface() != ChatSurface::Discord {
+            return;
+        }
+        let mid = ev
+            .payload
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.db.latest_message_id_for_route(r).ok().flatten());
+        if let Some(mid) = mid {
+            let dedup = format!("react:eyes:{}:{mid}", r.channel_id());
+            let _ = self.enqueue_discord_reaction(r, &mid, "👀", Some(&dedup));
+        }
+    }
+
     // --- Step 6: Outbox Delivery ---
 
     pub fn drain_outbox(&mut self) -> Result<usize> {
@@ -3624,16 +3678,19 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             };
 
             if target_channel == ChatSurface::Discord {
+                let is_reaction = matches!(item.kind.as_str(), "reaction" | "reaction_remove");
                 if !self.discord.enabled() {
                     self.log_info(&format!("[OUTBOX:discord:{}] {report_text}", item.kind));
                     self.db.mark_outbox_sent(item.id, Some("local-discord"))?;
-                    append_reported(
-                        &self.cfg.paths(),
-                        &report_text,
-                        &item.kind,
-                        item.task_slug.as_deref(),
-                        self.cfg.reported_max_entries,
-                    )?;
+                    if !is_reaction {
+                        append_reported(
+                            &self.cfg.paths(),
+                            &report_text,
+                            &item.kind,
+                            item.task_slug.as_deref(),
+                            self.cfg.reported_max_entries,
+                        )?;
+                    }
                     sent_count += 1;
                     continue;
                 }
@@ -3651,6 +3708,57 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                         "Discord outbox item missing channel_id and discord_default_channel_id is empty",
                         5,
                     )?;
+                    continue;
+                }
+                if is_reaction {
+                    let emoji = item.text.trim();
+                    let target_msg_id = item
+                        .meta
+                        .get("message_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            route
+                                .as_ref()
+                                .and_then(|r| self.db.latest_message_id_for_route(r).ok().flatten())
+                        });
+                    let Some(mid) = target_msg_id else {
+                        self.db.mark_outbox_failed(
+                            item.id,
+                            "Discord reaction outbox item missing target message_id",
+                            5,
+                        )?;
+                        continue;
+                    };
+                    if emoji.is_empty() {
+                        self.db.mark_outbox_failed(
+                            item.id,
+                            "Discord reaction outbox item missing emoji",
+                            5,
+                        )?;
+                        continue;
+                    }
+                    let react_res = if item.kind == "reaction_remove" {
+                        self.discord.remove_reaction(&channel_id, &mid, emoji)
+                    } else {
+                        self.discord.add_reaction(&channel_id, &mid, emoji)
+                    };
+                    match react_res {
+                        Ok(()) => {
+                            let ext = format!("{}:{mid}:{emoji}", item.kind);
+                            self.db.mark_outbox_sent(item.id, Some(&ext))?;
+                            sent_count += 1;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[baldricd] Discord reaction delivery failed for #{}: {e}",
+                                item.id
+                            );
+                            self.db.mark_outbox_failed(item.id, &e.to_string(), 5)?;
+                        }
+                    }
                     continue;
                 }
                 let components = if item.kind == "approval" {
