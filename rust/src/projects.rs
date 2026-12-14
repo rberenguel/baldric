@@ -717,30 +717,183 @@ pub fn extract_conversation_window(
     (max_step, tail_out, wide_users, final_replies)
 }
 
-/// Harvest the latest assistant reply from a conversation's transcript after `after_step`.
-/// Used when a delegated cross-repo worker reaches `RUN_STATE_IDLE` so Baldric can report back
-/// without requiring cross-sandbox permissions inside the target repo workspace.
-pub fn extract_latest_assistant_reply(
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarvestedReply {
+    pub max_step: i64,
+    pub reply_text: String,
+    pub is_final_reply: bool,
+    pub model_steps: usize,
+    pub pending_tool: String,
+    pub ends_on_tool_result: bool,
+    pub last_error: String,
+}
+
+fn unwrap_tool_arg_str(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(Value::String(inner)) = serde_json::from_str::<Value>(trimmed) {
+                let inner_trimmed = inner.trim();
+                if !inner_trimmed.is_empty() {
+                    return Some(inner_trimmed.to_string());
+                }
+            }
+            Some(trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn tool_arg_is_true(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => {
+            let t = s.trim().trim_matches('"');
+            t.eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    }
+}
+
+fn format_tool_call_names(calls: &[Value]) -> String {
+    let names: Vec<String> = calls
+        .iter()
+        .filter_map(|tc| {
+            let name = tc
+                .get("name")
+                .or_else(|| tc.pointer("/function/name"))
+                .and_then(|v| v.as_str())?;
+            let args = tc.get("args").or_else(|| tc.pointer("/function/arguments"));
+            if name == "run_command"
+                && tool_arg_is_true(args.and_then(|a| a.get("BypassSandbox")))
+            {
+                Some("run_command (BypassSandbox)".to_string())
+            } else {
+                Some(name.to_string())
+            }
+        })
+        .collect();
+    if names.is_empty() {
+        "tool_call".into()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn extract_user_facing_tool_reply(calls: &[Value]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for tc in calls {
+        let name = tc
+            .get("name")
+            .or_else(|| tc.pointer("/function/name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let args = tc.get("args").or_else(|| tc.pointer("/function/arguments"));
+        match name {
+            "notify_user" => {
+                if let Some(msg) = args
+                    .and_then(|a| a.get("Message").or_else(|| a.get("message")))
+                    .and_then(unwrap_tool_arg_str)
+                {
+                    parts.push(msg);
+                }
+            }
+            "ask_question" => {
+                if let Some(qval) = args.and_then(|a| a.get("questions")) {
+                    let parsed_arr: Option<Vec<Value>> = match qval {
+                        Value::Array(arr) => Some(arr.clone()),
+                        Value::String(s) => serde_json::from_str::<Value>(s)
+                            .ok()
+                            .and_then(|v| match v {
+                                Value::Array(arr) => Some(arr),
+                                Value::String(inner) => serde_json::from_str::<Vec<Value>>(&inner).ok(),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    if let Some(qs) = parsed_arr {
+                        for q in qs {
+                            let qtext = q.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            if qtext.is_empty() {
+                                continue;
+                            }
+                            let opts: Vec<&str> = q
+                                .get("options")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| arr.iter().filter_map(|o| o.as_str()).collect())
+                                .unwrap_or_default();
+                            if opts.is_empty() {
+                                parts.push(format!("Question: {qtext}"));
+                            } else {
+                                parts.push(format!("Question: {qtext}\nOptions: {}", opts.join(" | ")));
+                            }
+                        }
+                    }
+                }
+            }
+            "ask_custom_permission" => {
+                if let Some(grant) = args
+                    .and_then(|a| a.get("Grant").or_else(|| a.get("grant")))
+                    .and_then(unwrap_tool_arg_str)
+                {
+                    parts.push(format!("Permission requested: {grant}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+/// Inspect a conversation's transcript strictly after `after_step` and extract the latest
+/// assistant reply along with liveness/finality metadata so `baldricd` can distinguish
+/// transcript flush lag and pending tool approvals from truly silent idle conversations.
+pub fn inspect_assistant_reply(
     brain_dir: &str,
     conversation_id: &str,
     after_step: i64,
     max_chars: usize,
-) -> (i64, String) {
-    let transcript = expand_tilde(brain_dir)
+) -> HarvestedReply {
+    let logs_dir = expand_tilde(brain_dir)
         .join(conversation_id)
         .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
-    if !transcript.is_file() {
-        return (after_step, String::new());
-    }
+        .join("logs");
+    let primary = logs_dir.join("transcript.jsonl");
+    let transcript = if primary.is_file() {
+        primary
+    } else {
+        let full = logs_dir.join("transcript_full.jsonl");
+        if full.is_file() {
+            full
+        } else {
+            return HarvestedReply {
+                max_step: after_step,
+                ..Default::default()
+            };
+        }
+    };
     let Ok(raw) = fs::read_to_string(&transcript) else {
-        return (after_step, String::new());
+        return HarvestedReply {
+            max_step: after_step,
+            ..Default::default()
+        };
     };
 
     let mut max_step = after_step;
     let mut final_reply = String::new();
     let mut any_model_reply = String::new();
+    let mut is_final_reply = false;
+    let mut model_steps: usize = 0;
+    let mut pending_tool = String::new();
+    let mut ends_on_tool_result = false;
+    let mut last_error = String::new();
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -759,20 +912,56 @@ pub fn extract_latest_assistant_reply(
         }
         let source = obj.get("source").and_then(|v| v.as_str()).unwrap_or("");
         let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let content = obj.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-        if content.is_empty() {
-            continue;
-        }
-        if source == "MODEL" && typ == "PLANNER_RESPONSE" {
-            any_model_reply = content.to_string();
-            let no_tools = obj
-                .get("tool_calls")
-                .and_then(|v| v.as_array())
-                .map(|a| a.is_empty())
-                .unwrap_or(true);
-            if no_tools {
-                final_reply = content.to_string();
+        let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if status == "ERROR" {
+            if let Some(err) = obj.get("error").and_then(|v| v.as_str()) {
+                let t = err.trim();
+                if !t.is_empty() {
+                    last_error = trunc_chars(t, 300);
+                }
             }
+        }
+
+        if typ == "PLANNER_RESPONSE" && (source.is_empty() || source == "MODEL") {
+            model_steps += 1;
+            ends_on_tool_result = false;
+            let content = obj
+                .get("content")
+                .or_else(|| obj.get("text"))
+                .or_else(|| obj.get("response"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let calls = obj.get("tool_calls").and_then(|v| v.as_array());
+            let no_tools = calls.map(|a| a.is_empty()).unwrap_or(true);
+
+            if !content.is_empty() {
+                any_model_reply = content.to_string();
+                last_error.clear();
+                if no_tools {
+                    final_reply = content.to_string();
+                    is_final_reply = true;
+                }
+            }
+
+            if let Some(arr) = calls.filter(|a| !a.is_empty()) {
+                if let Some(user_msg) = extract_user_facing_tool_reply(arr) {
+                    final_reply = user_msg;
+                    is_final_reply = true;
+                    pending_tool.clear();
+                    last_error.clear();
+                } else {
+                    pending_tool = format_tool_call_names(arr);
+                }
+            } else {
+                pending_tool.clear();
+            }
+        } else if typ == "GENERIC" || typ.contains("TOOL") || source == "TOOL" {
+            pending_tool.clear();
+            ends_on_tool_result = true;
+        } else if typ == "USER_INPUT" || source == "USER_EXPLICIT" {
+            pending_tool.clear();
+            ends_on_tool_result = false;
         }
     }
 
@@ -781,7 +970,29 @@ pub fn extract_latest_assistant_reply(
     } else {
         any_model_reply
     };
-    (max_step, trunc_chars(&chosen, max_chars))
+
+    HarvestedReply {
+        max_step,
+        reply_text: trunc_chars(&chosen, max_chars),
+        is_final_reply,
+        model_steps,
+        pending_tool,
+        ends_on_tool_result,
+        last_error,
+    }
+}
+
+/// Harvest the latest assistant reply from a conversation's transcript after `after_step`.
+/// Used when a delegated cross-repo worker reaches `RUN_STATE_IDLE` so Baldric can report back
+/// without requiring cross-sandbox permissions inside the target repo workspace.
+pub fn extract_latest_assistant_reply(
+    brain_dir: &str,
+    conversation_id: &str,
+    after_step: i64,
+    max_chars: usize,
+) -> (i64, String) {
+    let h = inspect_assistant_reply(brain_dir, conversation_id, after_step, max_chars);
+    (h.max_step, h.reply_text)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1064,4 +1275,121 @@ pub fn format_tracked_projects_telegram(rows: &[ProjectState]) -> String {
         lines.push(format!("- `{}` [{}] ({}){}", p.name, p.status, day, detail));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    fn write_transcript(dir: &Path, cid: &str, lines: &[Value]) {
+        let log_dir = dir.join(cid).join(".system_generated").join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let body = lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(log_dir.join("transcript.jsonl"), body).unwrap();
+    }
+
+    #[test]
+    fn inspect_reply_distinguishes_flushed_final_reply_from_tool_tail() {
+        let dir = tempdir().unwrap();
+        let brain = dir.path().to_string_lossy().to_string();
+        let cid = "conv-flush";
+
+        // Only tool call + GENERIC result flushed so far (final PLANNER_RESPONSE not yet on disk)
+        write_transcript(
+            dir.path(),
+            cid,
+            &[
+                json!({"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Old reply"}),
+                json!({"step_index": 11, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Run the binary"}),
+                json!({"step_index": 12, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"bin/baldric-reminders\""}}]}),
+                json!({"step_index": 13, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0."}),
+            ],
+        );
+        let mid = inspect_assistant_reply(&brain, cid, 10, 2000);
+        assert_eq!(mid.max_step, 13);
+        assert!(!mid.is_final_reply);
+        assert!(mid.reply_text.is_empty());
+        assert!(mid.ends_on_tool_result);
+        assert!(mid.pending_tool.is_empty());
+        assert_eq!(mid.model_steps, 1);
+
+        // Now final PLANNER_RESPONSE flushes at step 14
+        write_transcript(
+            dir.path(),
+            cid,
+            &[
+                json!({"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Old reply"}),
+                json!({"step_index": 11, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Run the binary"}),
+                json!({"step_index": 12, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"bin/baldric-reminders\""}}]}),
+                json!({"step_index": 13, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0."}),
+                json!({"step_index": 14, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Triggered baldric-reminders — macOS prompt is up."}),
+            ],
+        );
+        let done = inspect_assistant_reply(&brain, cid, 10, 2000);
+        assert_eq!(done.max_step, 14);
+        assert!(done.is_final_reply);
+        assert_eq!(done.reply_text, "Triggered baldric-reminders — macOS prompt is up.");
+        assert!(!done.ends_on_tool_result);
+        assert_eq!(done.model_steps, 2);
+    }
+
+    #[test]
+    fn inspect_reply_extracts_user_facing_tools_and_pending_bypass_sandbox() {
+        let dir = tempdir().unwrap();
+        let brain = dir.path().to_string_lossy().to_string();
+
+        // 1) notify_user with double-encoded JSON string arg
+        write_transcript(
+            dir.path(),
+            "conv-notify",
+            &[json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "notify_user", "args": {"Message": "\"Please approve the macOS prompt.\""}}]
+            })],
+        );
+        let h_notify = inspect_assistant_reply(&brain, "conv-notify", 1, 2000);
+        assert!(h_notify.is_final_reply);
+        assert_eq!(h_notify.reply_text, "Please approve the macOS prompt.");
+
+        // 2) ask_question with JSON-encoded questions array
+        write_transcript(
+            dir.path(),
+            "conv-ask",
+            &[json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "ask_question", "args": {"questions": "[{\"question\":\"Which list?\",\"options\":[\"Foo\",\"Payments\"]}]"}}]
+            })],
+        );
+        let h_ask = inspect_assistant_reply(&brain, "conv-ask", 1, 2000);
+        assert!(h_ask.is_final_reply);
+        assert!(h_ask.reply_text.contains("Which list?"));
+        assert!(h_ask.reply_text.contains("Foo | Payments"));
+
+        // 3) Unanswered run_command with BypassSandbox: true
+        write_transcript(
+            dir.path(),
+            "conv-pending",
+            &[json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"bin/baldric-reminders auth-request\"", "BypassSandbox": "true"}}]
+            })],
+        );
+        let h_pend = inspect_assistant_reply(&brain, "conv-pending", 1, 2000);
+        assert!(!h_pend.is_final_reply);
+        assert!(h_pend.reply_text.is_empty());
+        assert_eq!(h_pend.pending_tool, "run_command (BypassSandbox)");
+    }
 }

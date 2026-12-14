@@ -511,7 +511,7 @@ fn run_gateway_loop(
             if session_id.is_some() {
                 format!("{}/?v=10&encoding=json", rurl.trim_end_matches('/'))
             } else {
-                format!("wss://gateway.discord.gg/?v=10&encoding=json")
+                "wss://gateway.discord.gg/?v=10&encoding=json".to_string()
             }
         } else {
             let tmp_client = DiscordClient::new(true, bot_token.clone(), String::new(), String::new(), 5, 5.0);

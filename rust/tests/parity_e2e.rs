@@ -1796,3 +1796,168 @@ fn discord_space_inheritance_worker_patch_through_approval_rename_and_dreaming()
     let updated_task = parse_task_file(&task.path).unwrap();
     assert_eq!(updated_task.status(), "in_progress");
 }
+
+#[test]
+fn idle_harvest_grace_waits_for_delayed_transcript_flush_and_reports_pending_tool() {
+    let dir = tempdir().unwrap();
+    let brain_dir = dir.path().join("brain");
+    let mut cfg = load_config(Some(dir.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.debounce_sec = 0.0;
+    cfg.idle_harvest_grace_sec = 15;
+    cfg.brain_dir = brain_dir.to_string_lossy().to_string();
+
+    let mut daemon =
+        BaldricDaemon::new(cfg, RecordingTelegram::new(), FakeDispatcher::default(), false).unwrap();
+
+    let repo_cid = "38cfde87-0eee-40b4-a472-e5438dca7cda";
+    let repo_pid = "proj-baldric";
+    daemon
+        .db
+        .upsert_project_state(&baldric::db::ProjectStateUpdate {
+            name: "baldric",
+            path: Some("/Users/ruben/code/baldric"),
+            status: Some("active"),
+            last_conv_id: Some(repo_cid),
+            last_conv_title: Some("baldric dev"),
+            ..Default::default()
+        })
+        .unwrap();
+    daemon
+        .db
+        .upsert_conversation_watermark(
+            repo_cid,
+            "baldric dev",
+            repo_pid,
+            "2026-12-14T17:00:00Z",
+            1930,
+            "active",
+        )
+        .unwrap();
+
+    let log_dir = brain_dir
+        .join(repo_cid)
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let transcript = log_dir.join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            json!({"step_index": 1930, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Prior reply"})
+        ),
+    )
+    .unwrap();
+
+    // Enqueue a repo_dispatch and dispatch it
+    daemon
+        .db
+        .enqueue_event(
+            "discord",
+            "repo_dispatch",
+            &json!({
+                "repo_name": "baldric",
+                "text": "Run the reminders binary",
+                "route_id": "dc:1582082858292486388",
+                "thread_id": "dc:1582082858292486388",
+                "force_new": false
+            }),
+            Some("dc-delayed-flush-1"),
+            Some("baldric"),
+            None,
+            7,
+        )
+        .unwrap();
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.db.active_runs(Some("repo_worker")).unwrap().len(), 1);
+
+    // 1) Conversation flips to RUN_STATE_IDLE BEFORE final PLANNER_RESPONSE is flushed to disk
+    //    (only USER_INPUT + tool-call PLANNER_RESPONSE + GENERIC tool output are on disk).
+    let mut partial = fs::read_to_string(&transcript).unwrap();
+    partial.push_str(&format!(
+        "{}\n{}\n{}\n",
+        json!({"step_index": 1931, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Run the reminders binary"}),
+        json!({"step_index": 1932, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"bin/baldric-reminders auth-request\""}}]}),
+        json!({"step_index": 1933, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0."}),
+    ));
+    fs::write(&transcript, &partial).unwrap();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(repo_cid.into(), "RUN_STATE_IDLE".into());
+
+    // First reconcile tick MUST defer finishing instead of emitting a false "no new assistant reply"
+    let rec1 = daemon.reconcile_runs().unwrap();
+    assert_eq!(rec1, 0);
+    assert_eq!(daemon.db.active_runs(Some("repo_worker")).unwrap().len(), 1);
+
+    // 2) Final PLANNER_RESPONSE flushes to transcript.jsonl -> next reconcile harvests it cleanly!
+    partial.push_str(&format!(
+        "{}\n",
+        json!({"step_index": 1934, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Ran bin/baldric-reminders auth-request — permission granted."})
+    ));
+    fs::write(&transcript, &partial).unwrap();
+
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.db.active_runs(Some("repo_worker")).unwrap().len(), 0);
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    let intake_prompt = daemon.dispatcher.new_calls[0]["prompt"].as_str().unwrap();
+    assert!(intake_prompt.contains("Ran bin/baldric-reminders auth-request"));
+    assert!(!intake_prompt.contains("no new assistant reply"));
+
+    // Mark intake idle before testing pending-tool fallback
+    let intake_cid = daemon.dispatcher.new_calls[0]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(intake_cid, "RUN_STATE_IDLE".into());
+    daemon.reconcile_runs().unwrap();
+
+    // 3) Second dispatch: agent pauses on BypassSandbox tool call; after grace expires,
+    //    baldricd reports the pending tool instead of claiming no reply was found.
+    daemon.cfg.idle_harvest_grace_sec = 0;
+    daemon
+        .db
+        .enqueue_event(
+            "discord",
+            "repo_dispatch",
+            &json!({
+                "repo_name": "baldric",
+                "text": "Trigger unsandboxed reminders auth",
+                "route_id": "dc:1582082858292486388",
+                "thread_id": "dc:1582082858292486388",
+                "force_new": false
+            }),
+            Some("dc-pending-tool-2"),
+            Some("baldric"),
+            None,
+            7,
+        )
+        .unwrap();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(repo_cid.into(), "RUN_STATE_RUNNING".into());
+    daemon.tick(Some(0)).unwrap();
+
+    partial.push_str(&format!(
+        "{}\n{}\n",
+        json!({"step_index": 1935, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Trigger unsandboxed reminders auth"}),
+        json!({"step_index": 1936, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"bin/baldric-reminders auth-request\"", "BypassSandbox": "true"}}]}),
+    ));
+    fs::write(&transcript, &partial).unwrap();
+    daemon
+        .dispatcher
+        .run_states
+        .insert(repo_cid.into(), "RUN_STATE_IDLE".into());
+
+    daemon.tick(Some(0)).unwrap();
+    let last_prompt = daemon.dispatcher.send_calls.last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(last_prompt.contains("paused waiting on `run_command (BypassSandbox)`"));
+}

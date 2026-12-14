@@ -29,8 +29,8 @@ use crate::memory::{
 };
 use crate::projects::{
     extract_latest_assistant_reply, extract_token_usage, format_projects_telegram,
-    format_tracked_projects_telegram, inspect_transcript_liveness, scan_antigravity_conversations,
-    scan_code_projects,
+    format_tracked_projects_telegram, inspect_assistant_reply, inspect_transcript_liveness,
+    scan_antigravity_conversations, scan_code_projects, HarvestedReply,
 };
 use crate::prompts::{
     build_brief_prompt, build_dreamer_prompt, build_ingest_prompt, build_intake_followup_prompt,
@@ -2196,26 +2196,52 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             };
 
             if run_state == "RUN_STATE_IDLE" {
-                self.db
-                    .finish_run(&run.id, "done", "reconciled idle via ConversationService")?;
-                let _ = record_run_usage(&self.cfg, &self.db, run);
-                if run.role == "repo_worker" {
-                    self.harvest_repo_worker_report(&run.id, cid, run.task_slug.as_deref())?;
-                } else if run.role == "worker"
+                let is_repo_worker = run.role == "repo_worker";
+                let is_silent_worker = run.role == "worker"
                     && !self.db.has_worker_report_for_run(
                         &run.id,
                         run.task_slug.as_deref(),
                         &run.started_at,
-                    )?
-                {
-                    self.harvest_silent_worker_idle(run, cid)?;
+                    )?;
+
+                if is_repo_worker || is_silent_worker {
+                    let prev_step = self.run_prev_step(&run.id, is_repo_worker)?;
+                    let max_chars = if is_repo_worker { 2000 } else { 1500 };
+                    let harvest =
+                        inspect_assistant_reply(&self.cfg.brain_dir, cid, prev_step, max_chars);
+                    if !harvest.is_final_reply
+                        && self.should_defer_idle_harvest(&run.id, now_dt)?
+                    {
+                        continue;
+                    }
+                    self.clear_idle_seen_at(&run.id)?;
+                    self.db
+                        .finish_run(&run.id, "done", "reconciled idle via ConversationService")?;
+                    let _ = record_run_usage(&self.cfg, &self.db, run);
+                    if is_repo_worker {
+                        self.harvest_repo_worker_report(
+                            &run.id,
+                            cid,
+                            run.task_slug.as_deref(),
+                            prev_step,
+                            &harvest,
+                        )?;
+                    } else {
+                        self.harvest_silent_worker_idle(run, cid, prev_step, &harvest)?;
+                    }
+                } else {
+                    self.db
+                        .finish_run(&run.id, "done", "reconciled idle via ConversationService")?;
+                    let _ = record_run_usage(&self.cfg, &self.db, run);
                 }
                 finished += 1;
-            } else if run_state == "RUN_STATE_RUNNING"
-                && matches!(run.role.as_str(), "worker" | "repo_worker")
-                && self.cfg.worker_stall_sec > 0
-            {
-                self.check_worker_stall(run, cid, &update_time, now_dt)?;
+            } else if run_state == "RUN_STATE_RUNNING" {
+                self.clear_idle_seen_at(&run.id)?;
+                if matches!(run.role.as_str(), "worker" | "repo_worker")
+                    && self.cfg.worker_stall_sec > 0
+                {
+                    self.check_worker_stall(run, cid, &update_time, now_dt)?;
+                }
             }
         }
 
@@ -2337,31 +2363,86 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         Ok(())
     }
 
-    fn harvest_silent_worker_idle(&self, run: &crate::db::Run, conversation_id: &str) -> Result<()> {
-        let meta_key = format!("worker_run:{}", run.id);
+    fn run_prev_step(&self, run_id: &str, is_repo_worker: bool) -> Result<i64> {
+        let meta_key = if is_repo_worker {
+            format!("repo_run:{run_id}")
+        } else {
+            format!("worker_run:{run_id}")
+        };
         let meta: Value = self
             .db
             .get_kv(&meta_key)?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_else(|| json!({}));
-        let prev_step = meta.get("prev_step").and_then(|v| v.as_i64()).unwrap_or(-1);
+        Ok(meta.get("prev_step").and_then(|v| v.as_i64()).unwrap_or(-1))
+    }
+
+    /// Defer finalizing a `RUN_STATE_IDLE` run for up to `idle_harvest_grace_sec` when
+    /// `transcript.jsonl` has not yet flushed a definitive final assistant reply (protects against
+    /// both post-dispatch premature-idle and post-completion transcript flush races).
+    fn should_defer_idle_harvest(
+        &self,
+        run_id: &str,
+        now_dt: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        if self.cfg.idle_harvest_grace_sec <= 0 {
+            return Ok(false);
+        }
+        let key = format!("idle_seen_at:{run_id}");
+        let existing = self.db.get_kv(&key)?.unwrap_or_default();
+        if existing.trim().is_empty() {
+            self.db.set_kv(&key, &utc_now_iso())?;
+            return Ok(true);
+        }
+        let elapsed = parse_iso(&existing)
+            .map(|first| (now_dt - first).num_seconds().max(0))
+            .unwrap_or(self.cfg.idle_harvest_grace_sec);
+        Ok(elapsed < self.cfg.idle_harvest_grace_sec)
+    }
+
+    fn clear_idle_seen_at(&self, run_id: &str) -> Result<()> {
+        let key = format!("idle_seen_at:{run_id}");
+        if self
+            .db
+            .get_kv(&key)?
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            self.db.set_kv(&key, "")?;
+        }
+        Ok(())
+    }
+
+    fn harvest_silent_worker_idle(
+        &self,
+        run: &crate::db::Run,
+        conversation_id: &str,
+        prev_step: i64,
+        harvest: &HarvestedReply,
+    ) -> Result<()> {
         let route = self.resolve_run_route(run);
         let slug = run.task_slug.as_deref().unwrap_or(&run.id);
+        let short_cid = &conversation_id[..8.min(conversation_id.len())];
 
-        let (_new_step, reply_text) = extract_latest_assistant_reply(
-            &self.cfg.brain_dir,
-            conversation_id,
-            prev_step,
-            1500,
-        );
-        let body = if reply_text.trim().is_empty() {
+        let body = if !harvest.reply_text.trim().is_empty() {
             format!(
-                "Worker `{slug}` went idle without calling `baldric report` (conv `{}`). Check if it needs input or failed silently.",
-                &conversation_id[..8.min(conversation_id.len())]
+                "Worker `{slug}` went idle without calling `baldric report`. Last assistant output:\n{}",
+                harvest.reply_text
+            )
+        } else if !harvest.pending_tool.is_empty() {
+            format!(
+                "Worker `{slug}` paused waiting on `{}` (conv `{short_cid}`, step {}) — likely needs permission/approval in Antigravity.",
+                harvest.pending_tool, harvest.max_step
+            )
+        } else if !harvest.last_error.is_empty() {
+            format!(
+                "Worker `{slug}` went idle after a tool/step error (conv `{short_cid}`): {}",
+                harvest.last_error
             )
         } else {
             format!(
-                "Worker `{slug}` went idle without calling `baldric report`. Last assistant output:\n{reply_text}"
+                "Worker `{slug}` went idle without calling `baldric report` (conv `{short_cid}`, steps {prev_step}->{}). Check if it needs input or failed silently.",
+                harvest.max_step
             )
         };
         let mut payload = json!({
@@ -2427,6 +2508,8 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         run_id: &str,
         conversation_id: &str,
         fallback_repo: Option<&str>,
+        prev_step: i64,
+        harvest: &HarvestedReply,
     ) -> Result<()> {
         let meta_key = format!("repo_run:{run_id}");
         let meta: Value = self
@@ -2441,23 +2524,27 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             .filter(|s| !s.is_empty())
             .or(fallback_repo)
             .unwrap_or("repo");
-        let prev_step = meta.get("prev_step").and_then(|v| v.as_i64()).unwrap_or(-1);
         let route = extract_route_from_value(&meta);
         let ask = meta.get("ask").and_then(|v| v.as_str()).unwrap_or("");
+        let short_cid = &conversation_id[..8.min(conversation_id.len())];
 
-        let (_new_step, reply_text) = extract_latest_assistant_reply(
-            &self.cfg.brain_dir,
-            conversation_id,
-            prev_step,
-            2000,
-        );
-        let report_body = if reply_text.trim().is_empty() {
+        let report_body = if !harvest.reply_text.trim().is_empty() {
+            harvest.reply_text.clone()
+        } else if !harvest.pending_tool.is_empty() {
             format!(
-                "Conversation in `{repo_name}` (`{}`) reached idle, but no new assistant reply text was found in transcript.jsonl.",
-                &conversation_id[..8.min(conversation_id.len())]
+                "Conversation in `{repo_name}` (`{short_cid}`) paused waiting on `{}` (step {}) — likely needs permission/approval in Antigravity.",
+                harvest.pending_tool, harvest.max_step
+            )
+        } else if !harvest.last_error.is_empty() {
+            format!(
+                "Conversation in `{repo_name}` (`{short_cid}`) went idle after a tool/step error: {}",
+                harvest.last_error
             )
         } else {
-            reply_text
+            format!(
+                "Conversation in `{repo_name}` (`{short_cid}`) reached idle, but no new assistant reply text was found in transcript.jsonl (steps {prev_step}->{}, model_steps={}).",
+                harvest.max_step, harvest.model_steps
+            )
         };
 
         let mut payload = json!({
