@@ -275,6 +275,27 @@ enum Cmd {
         #[arg(long)]
         save: bool,
     },
+    /// Apple Reminders integration (auth status/request, list calendars, manual sync)
+    Reminders {
+        #[command(subcommand)]
+        sub: RemindersCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemindersCmd {
+    /// Check macOS EventKit Reminders authorization status (does not trigger prompt)
+    AuthStatus,
+    /// Request macOS EventKit Reminders full access (triggers TCC prompt if not determined)
+    AuthRequest,
+    /// List available Apple Reminders lists
+    Lists,
+    /// Run a Phase 1 Apple Reminders sync now (inbound pull + completion write-back)
+    Sync {
+        /// Force sync even if apple_reminders_enabled is false in config.json
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2276,6 +2297,34 @@ fn main() -> Result<()> {
                 }
             }
             print_json(&json!({"chat_id": detected, "saved": save && detected.is_some()}))?;
+        }
+        Cmd::Reminders { sub } => {
+            use baldric::reminders::{
+                sync_apple_reminders, RemindersClient, SwiftRemindersClient,
+            };
+            let client = SwiftRemindersClient::from_config(&cfg);
+            match sub {
+                RemindersCmd::AuthStatus => {
+                    let st = client.auth_status()?;
+                    print_json(&st)?;
+                }
+                RemindersCmd::AuthRequest => {
+                    let st = client.auth_request()?;
+                    print_json(&st)?;
+                }
+                RemindersCmd::Lists => {
+                    let lists = client.list_calendars()?;
+                    print_json(&json!({"lists": lists}))?;
+                }
+                RemindersCmd::Sync { force } => {
+                    let mut sync_cfg = cfg.clone();
+                    if force {
+                        sync_cfg.apple_reminders_enabled = true;
+                    }
+                    let res = sync_apple_reminders(&sync_cfg, &db, Some(&client))?;
+                    print_json(&res)?;
+                }
+            }
         }
     }
     Ok(())

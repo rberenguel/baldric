@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::agentapi::{AgentDispatcher, AntigravityDispatcher};
@@ -34,6 +34,7 @@ use crate::prompts::{
     build_intake_prompt, build_weekly_review_prompt, build_worker_followup_prompt,
     build_worker_prompt,
 };
+use crate::reminders::{flush_reminder_completions, sync_apple_reminders};
 use crate::telegram::{approval_inline_keyboard, TelegramClient, TelegramTransport};
 use crate::usage::{
     format_usage_one_liner, format_usage_telegram, record_run_usage, render_usage_html,
@@ -386,6 +387,7 @@ pub struct BaldricDaemon<T: TelegramTransport, D: AgentDispatcher> {
     pub telegram: T,
     pub dispatcher: D,
     pub verbose: bool,
+    last_reminders_poll: Option<Instant>,
 }
 
 impl BaldricDaemon<TelegramClient, AntigravityDispatcher> {
@@ -406,6 +408,7 @@ impl BaldricDaemon<TelegramClient, AntigravityDispatcher> {
             telegram,
             dispatcher,
             verbose,
+            last_reminders_poll: None,
         })
     }
 }
@@ -420,6 +423,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             telegram,
             dispatcher,
             verbose,
+            last_reminders_poll: None,
         })
     }
 
@@ -1076,6 +1080,11 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                 ) {
                     Ok(upd) => {
                         render_ledger_markdown(&self.cfg.paths(), &self.db)?;
+                        if new_status == "done" && self.cfg.apple_reminders_enabled {
+                            if let Err(e) = flush_reminder_completions(&self.cfg, &self.db, None) {
+                                eprintln!("[baldricd] reminders completion writeback error: {e}");
+                            }
+                        }
                         format!("Marked `{}` ({}) as **{new_status}**.", upd.id, upd.title)
                     }
                     Err(_) => format!("Ledger item `{lid}` not found."),
@@ -1697,6 +1706,47 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
     pub fn tick_timers(&self) -> Result<usize> {
         let fired = self.db.fire_due_timers(None)?;
         Ok(fired.len())
+    }
+
+    pub fn tick_apple_reminders(&mut self) -> Result<()> {
+        if !self.cfg.apple_reminders_enabled {
+            return Ok(());
+        }
+        let interval = Duration::from_secs(self.cfg.apple_reminders_poll_interval_sec.max(10) as u64);
+        let full_due = self
+            .last_reminders_poll
+            .map(|t| t.elapsed() >= interval)
+            .unwrap_or(true);
+        if full_due {
+            self.last_reminders_poll = Some(Instant::now());
+            match sync_apple_reminders(&self.cfg, &self.db, None) {
+                Ok(res) => {
+                    if self.verbose
+                        && (res.created > 0
+                            || res.updated > 0
+                            || res.completed_inbound > 0
+                            || res.completed_outbound > 0)
+                    {
+                        eprintln!(
+                            "[baldricd] apple_reminders sync: +{} ~{} done_in={} done_out={}",
+                            res.created,
+                            res.updated,
+                            res.completed_inbound,
+                            res.completed_outbound
+                        );
+                    }
+                    for err in res.errors {
+                        eprintln!("[baldricd] apple_reminders error: {err}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[baldricd] apple_reminders sync failed: {e}");
+                }
+            }
+        } else if let Err(e) = flush_reminder_completions(&self.cfg, &self.db, None) {
+            eprintln!("[baldricd] apple_reminders writeback failed: {e}");
+        }
+        Ok(())
     }
 
     // --- Step 4: Run Reconciliation & 0-Token Subworker Watchdog ---
@@ -2998,6 +3048,7 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
         let tg = self.poll_telegram(telegram_timeout)?;
         let q = self.ingest_queue_dir()?;
         let tmr = self.tick_timers()?;
+        let _ = self.tick_apple_reminders();
         let rec = self.reconcile_runs()?;
         let dispatched = self.dispatch_next()?;
         let out = self.drain_outbox()?;

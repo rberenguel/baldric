@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>net.mostlymaths.baldric.reminders</string>
+    <key>CFBundleName</key>
+    <string>baldric-reminders</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Baldric reads your selected Apple Reminders lists into the Action Ledger and marks reminders complete when you finish them.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>Baldric reads your selected Apple Reminders lists into the Action Ledger and marks reminders complete when you finish them.</string>
+</dict>
+</plist>

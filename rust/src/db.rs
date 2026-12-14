@@ -258,6 +258,19 @@ CREATE TABLE IF NOT EXISTS run_token_usage (
 
 CREATE INDEX IF NOT EXISTS idx_run_token_usage_day_role
     ON run_token_usage(day DESC, role, model);
+
+CREATE TABLE IF NOT EXISTS reminders_sync (
+    ledger_id TEXT PRIMARY KEY REFERENCES ledger_items(id) ON DELETE CASCADE,
+    reminder_ext_id TEXT NOT NULL UNIQUE,
+    list_name TEXT NOT NULL DEFAULT '',
+    reminder_completed INTEGER NOT NULL DEFAULT 0,
+    last_synced_hash TEXT NOT NULL DEFAULT '',
+    reminder_modified_at TEXT NOT NULL DEFAULT '',
+    last_synced_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_sync_ext_id
+    ON reminders_sync(reminder_ext_id);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +349,25 @@ pub struct TopicHit {
     pub description: String,
     pub entities: String,
     pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReminderSyncRow {
+    pub ledger_id: String,
+    pub reminder_ext_id: String,
+    pub list_name: String,
+    pub reminder_completed: bool,
+    pub last_synced_hash: String,
+    pub reminder_modified_at: String,
+    pub last_synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingReminderCompletion {
+    pub ledger_id: String,
+    pub reminder_ext_id: String,
+    pub list_name: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2953,6 +2985,132 @@ fn row_to_run_token_usage(r: &Row<'_>) -> rusqlite::Result<RunTokenUsage> {
         output_tokens: r.get(13)?,
         recorded_at: r.get(14)?,
     })
+}
+
+impl BaldricDB {
+    pub fn get_ledger_item_by_source_ref(
+        &self,
+        source: &str,
+        source_ref: &str,
+    ) -> Result<Option<LedgerItem>> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT id, title, details, status, priority, category, source, source_ref, provenance, due_at, snooze_until, waiting_on, task_slug, last_surfaced_at, surface_count, created_at, updated_at
+                 FROM ledger_items WHERE source = ?1 AND source_ref = ?2",
+                params![source, source_ref],
+                row_to_ledger_item,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_reminder_sync(
+        &self,
+        ledger_id: &str,
+        reminder_ext_id: &str,
+        list_name: &str,
+        reminder_completed: bool,
+        last_synced_hash: &str,
+        reminder_modified_at: &str,
+    ) -> Result<()> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO reminders_sync
+                (ledger_id, reminder_ext_id, list_name, reminder_completed, last_synced_hash, reminder_modified_at, last_synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(ledger_id) DO UPDATE SET
+                reminder_ext_id = excluded.reminder_ext_id,
+                list_name = excluded.list_name,
+                reminder_completed = excluded.reminder_completed,
+                last_synced_hash = excluded.last_synced_hash,
+                reminder_modified_at = excluded.reminder_modified_at,
+                last_synced_at = excluded.last_synced_at",
+            params![
+                ledger_id,
+                reminder_ext_id,
+                list_name,
+                if reminder_completed { 1 } else { 0 },
+                last_synced_hash,
+                reminder_modified_at,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_reminder_sync_by_ext_id(&self, ext_id: &str) -> Result<Option<ReminderSyncRow>> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT ledger_id, reminder_ext_id, list_name, reminder_completed, last_synced_hash, reminder_modified_at, last_synced_at
+                 FROM reminders_sync WHERE reminder_ext_id = ?1",
+                params![ext_id],
+                |r| {
+                    Ok(ReminderSyncRow {
+                        ledger_id: r.get(0)?,
+                        reminder_ext_id: r.get(1)?,
+                        list_name: r.get(2)?,
+                        reminder_completed: r.get::<_, i64>(3)? != 0,
+                        last_synced_hash: r.get(4)?,
+                        reminder_modified_at: r.get(5)?,
+                        last_synced_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_pending_reminder_completions(&self) -> Result<Vec<PendingReminderCompletion>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT rs.ledger_id, rs.reminder_ext_id, rs.list_name, li.title
+             FROM reminders_sync rs
+             JOIN ledger_items li ON li.id = rs.ledger_id
+             WHERE li.status = 'done' AND rs.reminder_completed = 0
+             ORDER BY li.updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PendingReminderCompletion {
+                ledger_id: r.get(0)?,
+                reminder_ext_id: r.get(1)?,
+                list_name: r.get(2)?,
+                title: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_reminder_sync_completed(
+        &self,
+        ledger_id: &str,
+        reminder_modified_at: Option<&str>,
+    ) -> Result<()> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        if let Some(rm) = reminder_modified_at {
+            conn.execute(
+                "UPDATE reminders_sync
+                 SET reminder_completed = 1, reminder_modified_at = ?1, last_synced_at = ?2
+                 WHERE ledger_id = ?3",
+                params![rm, now, ledger_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE reminders_sync
+                 SET reminder_completed = 1, last_synced_at = ?1
+                 WHERE ledger_id = ?2",
+                params![now, ledger_id],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

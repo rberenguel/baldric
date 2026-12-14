@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/swift/baldric-reminders/target/baldric-reminders"
+if [ -x "$BIN" ]; then
+  exec "$BIN" "$@"
+fi
+echo "baldric-reminders Swift helper not built yet; run: \"$ROOT/swift/baldric-reminders/build.sh\"" >&2
+exit 1

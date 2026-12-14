@@ -201,6 +201,12 @@ pub struct BaldricConfig {
     pub icloud_imap_keychain_service: String,
     pub icloud_imap_password_file: String,
     pub icloud_imap_initial_days: i64,
+    pub apple_reminders_enabled: bool,
+    pub apple_reminders_bin: String,
+    pub apple_reminders_lists: Vec<String>,
+    pub apple_reminders_complete_writeback: bool,
+    pub apple_reminders_poll_interval_sec: i64,
+    pub apple_reminders_completed_lookback_days: i64,
     pub local_prefilter_enabled: bool,
     pub local_llm_url: String,
     pub local_llm_bin: String,
@@ -234,7 +240,7 @@ impl Default for BaldricConfig {
             worker_stall_sec: 120,
             dashboard_port: 9000,
             intake_max_turns: 40,
-            intake_max_age_hours: 24,
+            intake_max_age_hours: 168,
             rate_limit_window_sec: 10.0,
             rate_limit_max_messages: 3,
             max_preferences_lines: 50,
@@ -271,6 +277,16 @@ impl Default for BaldricConfig {
                 .to_string_lossy()
                 .to_string(),
             icloud_imap_initial_days: 14,
+            apple_reminders_enabled: false,
+            apple_reminders_bin: default_repo_root()
+                .join("bin")
+                .join("baldric-reminders")
+                .to_string_lossy()
+                .to_string(),
+            apple_reminders_lists: vec!["Baldric".into()],
+            apple_reminders_complete_writeback: true,
+            apple_reminders_poll_interval_sec: 60,
+            apple_reminders_completed_lookback_days: 14,
             local_prefilter_enabled: false,
             local_llm_url: "http://127.0.0.1:8089".into(),
             local_llm_bin: "/opt/homebrew/bin/llama-server".into(),

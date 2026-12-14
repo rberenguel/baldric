@@ -18,6 +18,7 @@ use crate::projects::{
     compute_pulse_fingerprint, extract_conversation_window, render_active_projects_topic,
     render_projects_state_topic, scan_antigravity_conversations, scan_code_projects,
 };
+use crate::reminders::sync_apple_reminders;
 
 #[derive(Debug, Clone, Default)]
 pub struct SourceCollectResult {
@@ -553,6 +554,37 @@ impl IngestSource for ICloudImapSource<'_> {
     }
 }
 
+pub struct AppleRemindersSource;
+
+impl IngestSource for AppleRemindersSource {
+    fn name(&self) -> &'static str {
+        "apple_reminders"
+    }
+
+    fn collect(&self, cfg: &BaldricConfig, db: &BaldricDB, _since_iso: &str) -> Result<SourceCollectResult> {
+        if !cfg.apple_reminders_enabled {
+            return Ok(SourceCollectResult {
+                source: self.name().into(),
+                ..Default::default()
+            });
+        }
+        match sync_apple_reminders(cfg, db, None) {
+            Ok(res) => Ok(SourceCollectResult {
+                source: self.name().into(),
+                upserted: res.created + res.updated + res.completed_inbound + res.completed_outbound,
+                raw_candidates: Vec::new(),
+            }),
+            Err(e) => {
+                eprintln!("[baldric] apple_reminders ingest skipped: {e}");
+                Ok(SourceCollectResult {
+                    source: self.name().into(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IngestSummary {
     pub since_iso: String,
@@ -583,8 +615,10 @@ pub fn run_deterministic_ingest(
     let s_proj = ProjectsPulseSource { dispatcher };
     let s_conv = ConversationTailSource { dispatcher };
     let s_imap = ICloudImapSource { client: imap_client };
+    let s_rem = AppleRemindersSource;
     let s_tg = TelegramEventsSource;
-    let default_list: Vec<&dyn IngestSource> = vec![&s_task, &s_drop, &s_proj, &s_conv, &s_imap, &s_tg];
+    let default_list: Vec<&dyn IngestSource> =
+        vec![&s_task, &s_drop, &s_proj, &s_conv, &s_imap, &s_rem, &s_tg];
     let sources = custom_sources.unwrap_or(&default_list);
 
     let mut per_source = BTreeMap::new();
