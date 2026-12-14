@@ -57,7 +57,50 @@ All 8 agent skills live in [.agents/skills/](.agents/skills/) (`baldric-intake`,
      ```
    - Antigravity Sidecar: copy [sidecars/baldricd.sidecar.json](sidecars/baldricd.sidecar.json) to `~/.gemini/config/sidecars/baldricd/sidecar.json` (adjusting paths to your clone and `$HOME`), then enable **Baldric Always-On Router (`baldricd`)** in the Antigravity Automations dashboard.
 
-## Telegram Commands
+## Optional: Discord Multi-Space Surface (Alongside Telegram)
+
+Baldric supports running a private Discord server alongside Telegram as a structured multi-space chat surface (`Category → Forum/Text Channel (Space) → Thread`), sharing the same `baldric.db`, Action Ledger, `topics/*.md`, Overseer, Workers, and Dreamer.
+
+1. **Create a private server & enable Developer Mode:**
+   - Create a private Discord server with **Forum channels** for topic spaces (e.g. `#baldric-updates`, `#home`, `#interests`) and **Forum or Text channels** for repos.
+   - In Discord **Settings → Advanced**, turn **ON Developer Mode** so you can right-click to copy your Server ID, User ID, and Channel IDs.
+
+2. **Create a private Discord Bot (watch out for the Installation tab gotchas!):**
+   - Go to [Discord Developer Portal](https://discord.com/developers/applications) → **New Application**.
+   - **Installation tab (do this BEFORE making the bot private!):**
+     - Under **Installation Contexts**, keep **Guild Install** checked (uncheck **User Install**).
+     - Under **Install Link**, change the dropdown from *Discord Provided Link* to **None**, then click **Save Changes**. *(Otherwise Discord blocks toggling Public Bot OFF with "Private application cannot have a default authorization link", and unchecking Guild Install causes "installation type not supported for this application".)*
+   - **Bot tab:**
+     - Toggle **Public Bot** **OFF**.
+     - Toggle **Message Content Intent** **ON** (required to read normal channel/thread messages; free and instant for private bots in <100 servers).
+     - Click **Reset Token** and copy the bot token, then **Save Changes**.
+   - **OAuth2 → URL Generator:**
+     - Select scope **`bot`** and **Integration Type: Guild Install**.
+     - Select permissions: *View Channels*, *Send Messages*, *Send Messages in Threads*, *Create Public Threads*, *Manage Threads*, *Embed Links*, *Attach Files*, *Read Message History*.
+     - Open the generated URL and invite the bot to your private server.
+
+3. **Store the bot token outside `~/.baldric/`:**
+   - macOS Keychain (recommended):
+     ```bash
+     security add-generic-password -U -a "$USER" -s baldric-discord-token -w
+     ```
+   - Or plaintext file (chmod `600`): `~/.config/baldric/discord_bot_token` (or env `BALDRIC_DISCORD_BOT_TOKEN`).
+
+4. **Enable in `~/.baldric/config.json` & restart `baldricd`:**
+   ```json
+   "discord_enabled": true,
+   "discord_allowed_guild_id": "<SERVER_ID>",
+   "discord_allowed_user_id": "<YOUR_USER_ID>",
+   "discord_default_channel_id": "<OPTIONAL_DEFAULT_CHANNEL_ID>",
+   "brief_targets": ["telegram"]
+   ```
+   Verify with `./bin/baldric status --json` (`"discord_configured": true`), then restart the `baldricd` sidecar.
+
+5. **Bind Spaces & use Threads:**
+   - Inside any Discord Forum/Text channel, run `/bind <topic|repo>` (0 tokens). Every new Thread created in that channel automatically inherits its `topic_slug` or `repo_name`, keeping per-thread Worker context small while Nightly Dreamer consolidates durable knowledge into `topics/<slug>.md`.
+   - Use `/thread <name>` to open a thread, `/rename <new title>` (or `baldric thread rename dc:<id> "<title>"`) to rename it, and Approve/Reject buttons directly in Discord.
+
+## Chat Commands (Telegram & Discord)
 
 - **Chief of Staff (Tier-0 = 0 LLM tokens unless noted):**
   - `/brief` / `/brief-now` — cached daily brief (0 tokens) / generate fresh brief
