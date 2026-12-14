@@ -9,7 +9,7 @@ _I have a cunning plan_
 
 Local-first, file-backed always-on personal chief-of-staff & autonomous agent harness for **Antigravity**, written in native **Rust** ([rust/](rust/)).
 
-- **Switchboard Overseer + Isolated Workers:** One thin, prompt-cached **Overseer** stays in the loop across all Telegram threads, dispatching real work (lookups, reports, diagrams, coding) to isolated **Workers** patched directly into their Telegram threads and **Repo Agents** running inside target repository workspaces.
+- **Switchboard Overseer + Isolated Workers (Discord & Telegram):** One thin, prompt-cached **Overseer** stays in the loop across all **Discord** spaces/threads (preferred for structured multi-space channels and lightweight emoji reactions) and **Telegram** threads (a streamlined single-chat option), dispatching real work (lookups, reports, diagrams, coding) to isolated **Workers** patched directly into their threads and **Repo Agents** running inside target repository workspaces.
 - **0-Token Subworker Watchdog:** Monitors active Workers and Repo Agents via `GetConversation` + `transcript.jsonl` liveness and alerts you immediately if a subworker stalls on a permission prompt, goes idle without reporting, or times out.
 - **Action Ledger, Briefs & Two-Pass Dreaming:** SQLite WAL + FTS5 memory (`~/.baldric/`), hourly ingestion (with optional Apple Silicon `Qwen3.5-4B` Tier-0.5 local pre-filter), crisp Daily Briefs, Sunday Weekly Reviews, and deterministic `gnuplot`/SVG/Graphviz diagram rendering.
 
@@ -31,15 +31,15 @@ All 8 agent skills live in [.agents/skills/](.agents/skills/) (`baldric-intake`,
    cd rust && cargo build --release
    ```
 
-3. **Create a Telegram bot & store its token in macOS Keychain:**
-   - Create a bot via `@BotFather` and enable **Threaded Mode** (+ **Sidebar Mode**) in the `@BotFather` Mini App → Bot Settings.
-   - Store the token outside `~/.baldric/`:
+3. **Connect a chat surface — Discord (recommended for channels/threads) and/or Telegram (streamlined option):**
+   - For **Discord** multi-space channels/threads and emoji reactions, follow **[Discord Multi-Space Surface](#discord-multi-space-surface-recommended-for-channels--threads)** below.
+   - For **Telegram** (streamlined single-chat Threaded Mode): create a bot via `@BotFather`, enable **Threaded Mode** (+ **Sidebar Mode**) in the `@BotFather` Mini App → Bot Settings, and store the token outside `~/.baldric/`:
      ```bash
      security add-generic-password -U -a "$USER" -s baldric-bot-token -w
      ```
      *(Resolution order: `BALDRIC_BOT_TOKEN` env → macOS Keychain `baldric-bot-token` → `~/.config/baldric/bot_token`.)*
 
-4. **Initialize state & detect your Telegram chat ID** (send one message to your bot first):
+4. **Initialize state & (if using Telegram) detect your chat ID** (send one message to your Telegram bot first):
    ```bash
    ./bin/baldric init
    ./bin/baldric telegram-detect-chat --save
@@ -57,9 +57,9 @@ All 8 agent skills live in [.agents/skills/](.agents/skills/) (`baldric-intake`,
      ```
    - Antigravity Sidecar: copy [sidecars/baldricd.sidecar.json](sidecars/baldricd.sidecar.json) to `~/.gemini/config/sidecars/baldricd/sidecar.json` (adjusting paths to your clone and `$HOME`), then enable **Baldric Always-On Router (`baldricd`)** in the Antigravity Automations dashboard.
 
-## Optional: Discord Multi-Space Surface (Alongside Telegram)
+## Discord Multi-Space Surface (Recommended for Channels & Threads)
 
-Baldric supports running a private Discord server alongside Telegram as a structured multi-space chat surface (`Category → Forum/Text Channel (Space) → Thread`), sharing the same `baldric.db`, Action Ledger, `topics/*.md`, Overseer, Workers, and Dreamer.
+A private Discord server is slightly preferred when you want structured multi-space organization (`Category → Forum/Text Channel (Space) → Thread`) and low-noise emoji reactions, while Telegram remains a streamlined option. Both surfaces can run independently or side by side, sharing the same `baldric.db`, Action Ledger, `topics/*.md`, Overseer, Workers, and Dreamer.
 
 1. **Create a private server & enable Developer Mode:**
    - Create a private Discord server with **Forum channels** for topic spaces (e.g. `#baldric-updates`, `#home`, `#interests`) and **Forum or Text channels** for repos.
@@ -96,11 +96,14 @@ Baldric supports running a private Discord server alongside Telegram as a struct
    ```
    Verify with `./bin/baldric status --json` (`"discord_configured": true`), then restart the `baldricd` sidecar.
 
-5. **Bind Spaces & use Threads:**
+5. **Bind Spaces, Threads & Emoji Reactions:**
    - Inside any Discord Forum/Text channel, run `/bind <topic|repo>` (0 tokens). Every new Thread created in that channel automatically inherits its `topic_slug` or `repo_name`, keeping per-thread Worker context small while Nightly Dreamer consolidates durable knowledge into `topics/<slug>.md`.
    - Use `/thread <name>` to open a thread, `/rename <new title>` (or `baldric thread rename dc:<id> "<title>"`) to rename it, and Approve/Reject buttons directly in Discord.
+   - **Emoji reactions:** `baldricd` automatically reacts with `👀` when dispatching a Worker or Repo Agent on Discord (skipping noisy "Sent to..." acks), and the Overseer uses `baldric react --thread dc:<id> <emoji>` (e.g. `👍`) for lightweight acknowledgements.
 
-## Chat Commands (Telegram & Discord)
+## Chat Commands (Discord & Telegram)
+
+Slash and text commands are routed through the same unified pipeline on both Discord and Telegram:
 
 - **Chief of Staff (Tier-0 = 0 LLM tokens unless noted):**
   - `/brief` / `/brief-now` — cached daily brief (0 tokens) / generate fresh brief
@@ -111,9 +114,10 @@ Baldric supports running a private Discord server alongside Telegram as a struct
   - `/usage [today|7d|30d|all|html]` — exact token usage & cache-hit stats (live local dashboard at `http://127.0.0.1:9000`, 0 tokens)
   - `/ingest` / `/dream` — trigger an ingestion or memory consolidation pass
 - **Threads, Switchboard & Cross-Repo Delegation:**
-  - `/threads` — list bound Telegram threads & patched workers (0 tokens)
-  - `/thread <repo|topic:slug|name>` — create a Telegram topic (auto-binds repo if tracked, else `topics/<slug>.md`)
-  - `/bind <repo|topic:slug|name>` / `/unbind` — bind or unbind current thread (0 tokens)
+  - `/threads` — list bound Discord/Telegram spaces, threads & patched workers (0 tokens)
+  - `/thread <repo|topic:slug|name>` — create a Discord thread or Telegram topic (auto-binds repo if tracked, else `topics/<slug>.md`)
+  - `/bind <repo|topic:slug|name>` / `/unbind` — bind or unbind current space/thread (0 tokens)
+  - `/rename <new title>` — rename the current Discord thread or Telegram topic (0 tokens)
   - `/repo <name> [--new] <ask>` — delegate an instruction directly to another repo's workspace
   - `/reset [overseer]` — detach an active worker, reset a repo thread's conversation, or reset the Overseer (0 tokens)
   - `@overseer <msg>` — bypass a patched worker/repo thread to speak directly to the Overseer
