@@ -825,6 +825,7 @@ fn main() -> Result<()> {
         Cmd::Status { json: as_json } => {
             init_state(&cfg, &db)?;
             let (tok, tok_src) = cfg.telegram_token_with_source();
+            let (dc_tok, dc_tok_src) = cfg.discord_token_with_source();
             let (icloud_pw, icloud_src) = cfg.icloud_imap_password_with_source();
             let open_ledger = db
                 .list_ledger_items(Some(&["open", "in_progress", "waiting"]), false, 500)?
@@ -840,6 +841,7 @@ fn main() -> Result<()> {
             let last_brief = db.get_kv_or("last_brief_at", "never")?;
             let last_dreamed = db.get_kv_or("last_dreamed_at", "never")?;
             let tg_ok = !tok.is_empty() && cfg.telegram_allowed_chat_id != 0;
+            let dc_ok = cfg.discord_enabled && !dc_tok.is_empty();
             let ic_ok = cfg.icloud_imap_enabled && !cfg.icloud_imap_user.is_empty() && !icloud_pw.is_empty();
             let health = audit_memory_health(&cfg.paths(), &cfg)?;
 
@@ -859,6 +861,10 @@ fn main() -> Result<()> {
                     "last_dreamed_at": last_dreamed,
                     "telegram_configured": tg_ok,
                     "telegram_token_source": tok_src,
+                    "discord_enabled": cfg.discord_enabled,
+                    "discord_configured": dc_ok,
+                    "discord_token_source": dc_tok_src,
+                    "discord_allowed_guild_id": cfg.discord_allowed_guild_id,
                     "icloud_mail_configured": ic_ok,
                     "icloud_mail_password_source": icloud_src,
                     "local_prefilter_enabled": cfg.local_prefilter_enabled,

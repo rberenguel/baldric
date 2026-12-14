@@ -179,5 +179,7 @@ For visual explanations on Telegram or vector figures in Pandoc XeLaTeX PDFs wit
 
 ## Credential & Sandbox Isolation
 - **Telegram token:** Never stored in `~/.baldric/`. Resolved in order: `BALDRIC_BOT_TOKEN` / `BALDRIC_TELEGRAM_BOT_TOKEN` env → macOS Keychain (`baldric-bot-token`) → `~/.config/baldric/bot_token`.
+- **Discord bot token (optional):** Never stored in `~/.baldric/`. Resolved in order: `BALDRIC_DISCORD_BOT_TOKEN` / `BALDRIC_DISCORD_TOKEN` env → macOS Keychain (`baldric-discord-token`) → `~/.config/baldric/discord_bot_token`. Enforces `discord_allowed_guild_id` + `discord_allowed_user_id`.
+- **Dual-surface chat routing (`route.rs`, `discord.rs`, `chat_routes`):** Telegram (`tg:<tid>`) and Discord (`dc:<snowflake>`) share one normalized ingress/command/patch-through pipeline and `outbox.channel` dispatcher. Discord runs on a lightweight synchronous `tungstenite` (`native-tls`) Gateway thread (no `tokio`), supports Forum/Text Space → child Thread topic/repo inheritance, `/rename` & `baldric thread rename`, Discord approval button Components, and reconnect REST catch-up.
 - **iCloud Mail (optional):** Strictly read-only IMAP (`EXAMINE` + `BODY.PEEK[]`, zero SMTP); app-specific password resolved from `BALDRIC_ICLOUD_IMAP_PASSWORD` env → Keychain (`baldric-icloud-imap`) → `~/.config/baldric/icloud_imap_password`.
 - **Gmail / Google Calendar (optional):** Strictly read-only Antigravity plugin commands (`gmail readonly`, `gcalendar readonly`).

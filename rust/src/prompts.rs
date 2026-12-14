@@ -660,6 +660,32 @@ pub fn build_brief_prompt(
     } else {
         format!("brief:{today}")
     };
+    let deliver_cmds = {
+        let targets: Vec<&str> = if cfg.brief_targets.is_empty() {
+            vec!["telegram"]
+        } else {
+            cfg.brief_targets.iter().map(String::as_str).collect()
+        };
+        let mut lines = Vec::new();
+        for (i, t) in targets.iter().enumerate() {
+            let trimmed = t.trim();
+            let dk = if i == 0 {
+                dedup_key.clone()
+            } else {
+                format!("{dedup_key}:t{i}")
+            };
+            if trimmed.eq_ignore_ascii_case("telegram") || trimmed.eq_ignore_ascii_case("tg:general") {
+                lines.push(format!(
+                    "`{baldric_bin} send --kind digest --dedup-key \"{dk}\" \"<brief text>\"`"
+                ));
+            } else {
+                lines.push(format!(
+                    "`{baldric_bin} send --thread {trimmed} --kind digest --dedup-key \"{dk}\" \"<brief text>\"`"
+                ));
+            }
+        }
+        lines.join(" and ")
+    };
     let hist_json = serde_json::to_string_pretty(&recent_history).unwrap_or_else(|_| "[]".into());
 
     format!(
@@ -693,7 +719,7 @@ CLI helper: `{baldric_bin}`\n\n\
    - **Do NOT pad** by listing coding projects.\n\
    - **Structure** (omit empty sections, keep under ~15 lines): Date header + 1-line Calendar/On-call summary (if any), **Today**, **Coming up**, and optional 1–2 line **conversational nudge** at the end.\n\
 3. Mark surfaced ledger items: `{baldric_bin} ledger mark-surfaced <L-001> ...`\n\
-4. Deliver to Telegram: `{baldric_bin} send --kind digest --dedup-key \"{dedup_key}\" \"<brief text>\"`\n\
+4. Deliver brief: {deliver_cmds}\n\
 5. ALWAYS finish cleanly:\n\
    - `{baldric_bin} brief-mark`\n\
    - `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",

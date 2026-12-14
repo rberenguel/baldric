@@ -589,6 +589,9 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
                         if resumed { "resumed" } else { "ready" },
                         &session_id[..8.min(session_id.len())]
                     ));
+                    if !resumed {
+                        ingested += self.catchup_discord_routes().unwrap_or(0);
+                    }
                 }
                 DiscordEvent::ThreadUpdate {
                     thread_id,
@@ -684,6 +687,81 @@ impl<T: TelegramTransport, D: AgentDispatcher> BaldricDaemon<T, D> {
             }
         }
         Ok(ingested)
+    }
+
+    fn catchup_discord_routes(&mut self) -> Result<usize> {
+        let routes = self.db.list_chat_routes(Some("discord"))?;
+        let mut caught_up = 0;
+        let inbox_dir = self.cfg.paths().inbox_dir();
+        for rt in routes.into_iter().filter(|r| !r.last_message_id.is_empty()).take(15) {
+            let Ok(mut msgs) = self
+                .discord
+                .fetch_messages_after(&rt.channel_id, &rt.last_message_id, 10)
+            else {
+                continue;
+            };
+            // Discord returns newest-first; sort ascending by snowflake ID so messages replay in order
+            msgs.sort_by_key(|m| {
+                m.get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+            });
+            for m in msgs {
+                if m.pointer("/author/bot").and_then(|v| v.as_bool()) == Some(true) {
+                    continue;
+                }
+                let author_id = m.pointer("/author/id").and_then(|v| v.as_str()).unwrap_or("");
+                if !self.cfg.discord_allowed_user_id.is_empty()
+                    && author_id != self.cfg.discord_allowed_user_id
+                {
+                    continue;
+                }
+                let Some(mid) = m.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let mut downloaded = Vec::new();
+                if let Some(atts) = m.get("attachments").and_then(|v| v.as_array()) {
+                    for a in atts {
+                        if let Some(url) = a.get("url").and_then(|v| v.as_str()) {
+                            let fname = a.get("filename").and_then(|v| v.as_str());
+                            if let Ok(path) =
+                                self.discord.download_attachment(url, &inbox_dir, fname)
+                            {
+                                downloaded.push(path.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                }
+                if content.is_empty() && downloaded.is_empty() {
+                    continue;
+                }
+                let inbound = InboundMessage {
+                    surface: ChatSurface::Discord,
+                    external_id: format!("dc:{mid}"),
+                    cmd_dedup: format!("cmd:dc:{mid}"),
+                    route: RouteId::discord(&rt.channel_id),
+                    parent_route: if rt.parent_id.is_empty() {
+                        None
+                    } else {
+                        Some(RouteId::discord(&rt.parent_id))
+                    },
+                    thread_name: if rt.title.is_empty() {
+                        None
+                    } else {
+                        Some(rt.title.clone())
+                    },
+                    message_id: Some(mid.to_string()),
+                    text: content.to_string(),
+                    attachments: downloaded,
+                    forwarded_from: String::new(),
+                    timestamp: m.get("timestamp").cloned(),
+                };
+                caught_up += self.handle_inbound_message(inbound)?;
+            }
+        }
+        Ok(caught_up)
     }
 
     fn download_telegram_attachments(&self, msg: &Value) -> Vec<String> {
