@@ -33,11 +33,14 @@ flowchart TD
         Repo["Cross-Repo Agents (parallel per repo)<br/>Runs in target repo workspace (projectId)<br/>Staged files in .baldric-handoff/"]
         Ingest["Cloud Ingest (flash)<br/>Gmail RO / GCal RO + kept candidates"]
         BriefRev["Daily Brief & Weekly Review (flash)<br/>Morning brief + Sunday project/memory pulse"]
+        Scout["Daily Proactive Scout (Neon Medium)<br/>Connects interests, home, projects & calendar<br/>Posts 0-2 sparks/day to Discord #sparks"]
         Dreamer["Nightly Dreamer (flash)<br/>Serialized (requires 0 other active runs)<br/>2-pass delta → in-place topic merge"]
     end
 
+    OpenCode["Optional: OpenCode Go Side-Channel (HTTP API)<br/>kimi-k3.1-pro (local-fetch PDF/URL digests)<br/>glm-5.3 (RSS/Atom feed pre-filter → Scout)"]
+
     subgraph State["Durable State on Disk (~/.baldric/)"]
-        DB["baldric.db (SQLite WAL + FTS5)<br/>events • timers • outbox • runs • kv<br/>ledger_items • ledger_history • project_state<br/>chat_routes • telegram_threads • conversation_watermarks<br/>topic_fts • mail_cache • mail_fts • run_token_usage"]
+        DB["baldric.db (SQLite WAL + FTS5)<br/>events • timers • outbox • runs • kv<br/>ledger_items • ledger_history • project_state<br/>chat_routes • telegram_threads • conversation_watermarks<br/>sparks • feeds • feed_items • topic_fts • mail_cache • run_token_usage"]
         Files["Markdown & Files (flock single-writer)<br/>PREFERENCES.md (max 50L) • INDEX.md • LEDGER.md<br/>topics/*.md (max 150L) • tasks/*.md • BRIEF.md<br/>inbox/ • queue/ • ingest/ • artifacts/ • reports/"]
         Render["Deterministic Renderers<br/>gnuplot • rsvg-convert (SVG) • Graphviz dot<br/>Pandoc + XeLaTeX (Inter font)"]
     end
@@ -59,17 +62,21 @@ flowchart TD
     Inbox -->|"repo_dispatch"| Repo
     Inbox -->|"ingest_trigger"| PreFilter
     Inbox -->|"brief_trigger / review_trigger"| BriefRev
+    Inbox -->|"scout_trigger (daily / /scout)"| Scout
     Inbox -->|"dream_trigger (0 runs active)"| Dreamer
+
+    OpenCode -.->|"optional feed hits"| Scout
+    Worker -.->|"optional baldric digest"| OpenCode
 
     PreFilter -->|"kept candidates or Gmail/GCal due"| Ingest
     CloudRO -.->|"read-only CLI"| Ingest
     CloudRO -.->|"GCal RO"| BriefRev
+    CloudRO -.->|"GCal / Gmail RO"| Scout
 
     Overseer -->|"baldric dispatch / repo-dispatch / timer"| Inbox
     Overseer -->|"baldric send / react --thread"| Outbox
     Worker -->|"baldric report (done|approval|blocked|escalate)"| Inbox
-    BriefRev -->|"baldric send"| Outbox
-    Dreamer -->|"baldric send (if notable)"| Outbox
+    BriefRev & Scout & Dreamer -->|"baldric send / spark add"| Outbox
 
     Watchdog -.->|"monitors liveness & harvests tokens"| Agents
     Watchdog -->|"stalled / idle_no_report / timed_out / repo reply"| Inbox
@@ -132,7 +139,8 @@ During every daemon tick, `reconcile_runs()` inspects active `worker` and `repo_
 | **Tier 0** | Native Rust (`baldricd` — 0 tokens) | Pure read/mutate slash/text commands (`/brief`, `/ledger`, `/done`, `/snooze`, `/p0..p3`, `/projects`, `/tasks`, `/status`, `/threads`, `/thread`, `/bind`, `/unbind`, `/rename`, `/reset`, `/usage`), dual-surface Discord/Telegram routing & auto-`👀` reactions, watchdog, token accounting, HTTP dashboard, queue/timer polling, deterministic project/transcript/iCloud IMAP sync |
 | **Tier 0.5** | Local `llama-server` (`Qwen3.5-4B-Q4_K_M`, Apple Silicon Metal, 0 MB idle RAM) | Optional ephemeral noise gate & full-transcript claim extraction across unseen Antigravity turns and iCloud mail before cloud triage |
 | **Tier 1** | `flash_lite` / `flash` | Overseer switchboard, cloud Ingest (Gmail RO / GCal RO + kept candidates), Daily Brief, Weekly Review (`/review`), Nightly Dreamer, routine Workers |
-| **Tier 2** | `gemini-4-neon-medium` / `gemini-4-neon-high` | Complex coding, cross-repo delegation (defaults to `medium`), deep analysis, and escalated tasks (`/medium`, `/high`) |
+| **Tier 2** | `gemini-4-neon-medium` / `gemini-4-neon-high` | Complex coding, cross-repo delegation (defaults to `medium`), daily proactive **Scout**, deep analysis, and escalated tasks (`/medium`, `/high`) |
+| **Optional Side-Channel** | **OpenCode Go** HTTP API (`kimi-k3.1-pro` / `glm-5.3`, disabled by default) | Strictly optional offloads that keep the core Gemini brain unified: local-fetched URL/PDF deep-reading digests (`baldric digest`) and high-volume RSS/Atom feed pre-filtering (`baldric feed sync`) feeding into daily Scout |
 
 **How Tier-0.5 (`local_llm.rs`) runs:**
 - Disabled by default in code (`local_prefilter_enabled: false`, `icloud_imap_enabled: false`) and enabled per-machine in `~/.baldric/config.json`.
@@ -152,6 +160,12 @@ Every `PLANNER_RESPONSE` step in Antigravity's `transcript.jsonl` records exact 
 For visual explanations on Discord/Telegram or vector figures in Pandoc XeLaTeX PDFs without generative image models, `baldric render` ([rust/src/render.rs](rust/src/render.rs)) wraps local `gnuplot`, `rsvg-convert` (SVG), and Graphviz `dot` with a unified `Inter` + `ForestGreen` publication style (outputting `.png` for chat or vector `.pdf`/`.svg` for Pandoc).
 
 ---
+
+### 9. Proactive Daily Scout & Optional OpenCode Go Offloads (`opencode.rs`)
+- **Daily Scout (`daily-scout`, default `10:00` local time, `gemini-4-neon-medium`):** Connects `topics/interests.md`, `topics/home.md`, `topics/projects-state.md`, upcoming calendar/tasks, and past sparks to surface **0–2 high-signal sparks/day** to Discord (`#sparks` / `sparks_route_id`) with interactive `👍 Interesting` / `👎 Pass` buttons. Button clicks run at 0 tokens and feed `spark_feedback_deltas` into Nightly Dreamer so `topics/interests.md` sharpens over time.
+- **Optional OpenCode Go Side-Channel (`opencode_enabled: false` by default):** For heavy reading and feed filtering without mixing brains in the core loop or burning Antigravity sidebar/quota:
+  - **Local-first extraction:** Because OpenCode Go has no web access, Rust fetches URLs (HTML-to-text), extracts PDFs (`pdftotext` / `pypdf`), and parses RSS/Atom feeds locally before posting the full text to `https://opencode.ai/inference/go/openai/v1/chat/completions`.
+  - **`baldric digest <url-or-file>`** sends full material to `kimi-k3.1-pro`; **`baldric feed add|list|sync`** uses `glm-5.3` to pre-filter RSS/Atom items against `topics/interests.md` and pass only distilled hits into daily Scout. Exact token usage is logged into `run_token_usage` (`:9000`).
 
 ## State Layout (`~/.baldric/`, override via `BALDRIC_HOME`)
 
@@ -185,4 +199,5 @@ For visual explanations on Discord/Telegram or vector figures in Pandoc XeLaTeX 
 - **Discord bot token (optional):** Never stored in `~/.baldric/`. Resolved in order: `BALDRIC_DISCORD_BOT_TOKEN` / `BALDRIC_DISCORD_TOKEN` env → macOS Keychain (`baldric-discord-token`) → `~/.config/baldric/discord_bot_token`. Enforces `discord_allowed_guild_id` + `discord_allowed_user_id`.
 - **Dual-surface chat routing (`route.rs`, `discord.rs`, `chat_routes`):** Discord (`dc:<snowflake>`, preferred for multi-space channels/threads & emoji reactions) and Telegram (`tg:<tid>`, streamlined Threaded Mode option) share one normalized ingress/command/patch-through pipeline and `outbox.channel` dispatcher. Discord runs on a lightweight synchronous `tungstenite` (`native-tls`) Gateway thread (no `tokio`), supports Forum/Text Space → child Thread topic/repo inheritance, emoji reactions (`baldric react`, auto-`👀` on dispatch), `/rename` & `baldric thread rename`, Discord approval button Components, and reconnect REST catch-up.
 - **iCloud Mail (optional):** Strictly read-only IMAP (`EXAMINE` + `BODY.PEEK[]`, zero SMTP); app-specific password resolved from `BALDRIC_ICLOUD_IMAP_PASSWORD` env → Keychain (`baldric-icloud-imap`) → `~/.config/baldric/icloud_imap_password`.
+- **OpenCode Go (optional):** API key never stored in `~/.baldric/`. Resolved from `BALDRIC_OPENCODE_API_KEY` / `OPENCODE_API_KEY` env → Keychain (`baldric-opencode-api-key`) → `~/.config/baldric/opencode_api_key`.
 - **Gmail / Google Calendar (optional):** Strictly read-only Antigravity plugin commands (`gmail readonly`, `gcalendar readonly`).

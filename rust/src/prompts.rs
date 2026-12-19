@@ -18,6 +18,7 @@ pub enum PromptRole {
     Ingest,
     Brief,
     Review,
+    Scout,
     Dreamer,
     Worker,
     RepoWorker,
@@ -30,6 +31,7 @@ impl PromptRole {
             PromptRole::Ingest => &["ingest"],
             PromptRole::Brief => &["brief", "daily-brief"],
             PromptRole::Review => &["review", "weekly-review"],
+            PromptRole::Scout => &["scout", "sparks", "radar"],
             PromptRole::Dreamer => &["dreamer"],
             PromptRole::Worker => &["worker", "task"],
             PromptRole::RepoWorker => &["repo_worker", "repo-worker", "repo", "coding"],
@@ -340,10 +342,11 @@ fn baldric_bin_str(cfg: &BaldricConfig) -> String {
         .to_string()
 }
 
-fn format_intake_events(events: &[Event]) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn format_intake_events(events: &[Event]) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let mut query_parts = Vec::new();
     let mut formatted_events = Vec::new();
     let mut bound_topics: Vec<String> = Vec::new();
+    let mut space_repos: Vec<String> = Vec::new();
 
     for ev in events {
         let text = ev
@@ -388,6 +391,25 @@ fn format_intake_events(events: &[Event]) -> (Vec<String>, Vec<String>, Vec<Stri
             if !bound_topics.iter().any(|t| t == tslug) {
                 bound_topics.push(tslug.to_string());
             }
+        }
+        if let Some(srepo) = ev
+            .payload
+            .get("space_repo")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.push_str(&format!(" | space_repo={srepo}"));
+            if !space_repos.iter().any(|r| r.eq_ignore_ascii_case(srepo)) {
+                space_repos.push(srepo.to_string());
+            }
+        }
+        if let Some(ccid) = ev
+            .payload
+            .get("current_conv_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.push_str(&format!(" | current_conv={ccid}"));
         }
         if let Some(hint) = ev.payload.get("requested_complexity").and_then(|v| v.as_str()) {
             extra.push_str(&format!(" | user_tier_hint={hint}"));
@@ -445,7 +467,34 @@ fn format_intake_events(events: &[Event]) -> (Vec<String>, Vec<String>, Vec<Stri
         ));
     }
 
-    (query_parts, formatted_events, bound_topics)
+    (query_parts, formatted_events, bound_topics, space_repos)
+}
+
+fn format_space_repo_convs(db: &BaldricDB, space_repos: &[String]) -> String {
+    if space_repos.is_empty() {
+        return String::new();
+    }
+    let mut blocks = Vec::new();
+    for repo in space_repos {
+        let convs = db.list_repo_conversations(repo, 8).unwrap_or_default();
+        if convs.is_empty() {
+            blocks.push(format!("### `{repo}`\n- (no known existing conversations)"));
+        } else {
+            let lines: Vec<String> = convs
+                .into_iter()
+                .map(|(cid, title, upd)| {
+                    let day = &upd[..10.min(upd.len())];
+                    let t = if title.is_empty() { "(untitled)" } else { title.as_str() };
+                    format!("- `{cid}` ({day}) {t}")
+                })
+                .collect();
+            blocks.push(format!("### `{repo}`\n{}", lines.join("\n")));
+        }
+    }
+    format!(
+        "\n## Recent Conversations in Space Repo(s) (for smart binding if requested)\n{}\n",
+        blocks.join("\n\n")
+    )
 }
 
 /// Slim delta prompt for Turns 2..N on the warm, cached centralized Overseer conversation.
@@ -458,7 +507,7 @@ pub fn build_intake_followup_prompt(
     events: &[Event],
     newly_bound_topics: &[String],
 ) -> String {
-    let (query_parts, formatted_events, _bound_topics) = format_intake_events(events);
+    let (query_parts, formatted_events, _bound_topics, space_repos) = format_intake_events(events);
     let paths = cfg.paths();
     let hits = surface_relevant_topics(&paths, db, &query_parts.join(" "), cfg.top_k_topics)
         .unwrap_or_default();
@@ -476,6 +525,7 @@ pub fn build_intake_followup_prompt(
             blocks.join("\n\n")
         )
     };
+    let space_convs_section = format_space_repo_convs(db, &space_repos);
     let pointers_section = if hits.is_empty() {
         String::new()
     } else {
@@ -490,8 +540,8 @@ pub fn build_intake_followup_prompt(
         "[Baldric Overseer turn | run `{run_id}`]\n\
 ## New Events\n\
 {batch}\n\
-{new_topics_section}{pointers_section}\n\
-Handle using your established Baldric Intake rules (always match each reply's `--thread <tid>` to the event's `thread_id`; on Discord `dc:...`, prefer `{baldric_bin} react --thread <dc:...> [--message-id <mid>] 👍` for simple acks and `👀` when investigating; stay quiet if nothing needs reporting) and close cleanly with:\n\
+{new_topics_section}{space_convs_section}{pointers_section}\n\
+Handle using your established Baldric Intake rules (always match each reply's `--thread <tid>` to the event's `thread_id`; for new threads with `space_repo=<repo>`, default to a fresh conversation via `{baldric_bin} repo-dispatch <repo> --new --thread <tid> \"<ask>\"` unless the user asks to bind/continue an existing conversation via `thread bind --conv <cid>` / `repo-dispatch --conv <cid>`; on Discord `dc:...`, prefer `{baldric_bin} react --thread <dc:...> [--message-id <mid>] 👍` for simple acks and `👀` when investigating; stay quiet if nothing needs reporting) and close cleanly with:\n\
 `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
         batch = formatted_events.join("\n"),
     )
@@ -503,7 +553,7 @@ pub fn build_intake_prompt(
     run_id: &str,
     events: &[Event],
 ) -> String {
-    let (query_parts, formatted_events, bound_topics) = format_intake_events(events);
+    let (query_parts, formatted_events, bound_topics, space_repos) = format_intake_events(events);
 
     let paths = cfg.paths();
     let hits = surface_relevant_topics(&paths, db, &query_parts.join(" "), cfg.top_k_topics)
@@ -535,6 +585,7 @@ pub fn build_intake_prompt(
         }
         format!("\n## Bound Thread Topic(s) (Preloaded)\n{}\n", blocks.join("\n\n"))
     };
+    let space_convs_section = format_space_repo_convs(db, &space_repos);
     let baldric_bin = baldric_bin_str(cfg);
 
     format!(
@@ -542,7 +593,7 @@ pub fn build_intake_prompt(
 You stay in the loop across ALL Telegram threads, delegated repo completions, background workers, and timers in this persistent conversation.\n\n\
 State home: `{home}`\n\
 CLI helper: `{baldric_bin}`\n\n\
-{prefs_section}{bound_topics_section}## Top Relevant Topic Pointers (read_file only if needed)\n\
+{prefs_section}{bound_topics_section}{space_convs_section}## Top Relevant Topic Pointers (read_file only if needed)\n\
 {pointers}\n\n\
 ## Active Tasks\n\
 {active_tasks}\n\n\
@@ -558,7 +609,10 @@ CLI helper: `{baldric_bin}`\n\n\
    - **Discord Reactions (`dc:...` threads):** For simple acknowledgements on Discord where a text reply would be noisy, react with `{baldric_bin} react --thread <dc:...> [--message-id <mid>] 👍` instead of sending a verbose message. When work is dispatched or being investigated, use `👀` (note: `baldricd` automatically adds `👀` when dispatching a Discord Worker or repo task, so skip redundant \"Sent to `<repo>`...\" text acks on Discord).
    - **Handle directly ONLY instant, zero-bloat actions:** quick conversational replies from already-loaded context, direct preference updates (`#direct`), Action Ledger adds/updates (`{baldric_bin} ledger add|done|snooze ...`), and reminder timers (`{baldric_bin} timer followup --in <dur> --mode remind ...`).
    - **Delegate ALL real work to isolated Workers (do NOT bloat this Overseer with raw Gmail/iCloud reads, Calendar dumps, file/code reading, Pandoc builds, or diagram scripts):**
-     - **Tracked repos (`tsuba`, `bonsai`, `mondrian`, etc.):** `{baldric_bin} repo-dispatch <repo> \"<clear, self-contained ask>\" [--new] [--thread <tid>] [--file <path>]...` (always pass local files/Telegram `attachments` via `--file <path>` so Baldric stages them into `.baldric-handoff/`). Send a 1-line ack (`{baldric_bin} send [--thread <tid>] \"Sent to <repo>...\"`).
+     - **Tracked repos (`tsuba`, `bonsai`, `mondrian`, etc.) & Smart Thread Binding:** A brand-new thread (including child threads in a repo Space tagged `space_repo=<repo>`) ALWAYS lands with you first. **Default to a brand-new conversation** (`{baldric_bin} repo-dispatch <repo> --new --thread <tid> \"<clear, self-contained ask>\" [--file <path>]...`) unless the user explicitly asks to bind/attach/continue an existing conversation!
+       - **Bind to an existing conversation:** Match from `Recent Conversations in Space Repo(s)` above (or inspect any repo via `{baldric_bin} project convs <repo>`), then run `{baldric_bin} thread bind <tid> <repo> --conv <cid>`. If the message also includes a task/question, dispatch it via `{baldric_bin} repo-dispatch <repo> --conv <cid> --thread <tid> \"<ask>\"`; if it's purely a binding request, confirm cleanly.
+       - Once dispatched or bound, `baldricd` automatically attaches that `conversation_id` to `<tid>` so subsequent follow-ups patch straight through without waking you (until the user escalates via `@overseer`).
+       - Always pass local files/attachments via `--file <path>` so Baldric stages them into `.baldric-handoff/`. On Telegram, send a 1-line ack (`{baldric_bin} send [--thread <tid>] \"Sent to <repo>...\"`); on Discord (`dc:...`), `baldricd` auto-reacts with `👀` so skip redundant text acks.
      - **Any other lookup, email/calendar search, research, report, diagram (`baldric render`), or multi-step task:** Create a task with `--thread <tid>` (`{baldric_bin} task create \"<title>\" --complexity <simple|standard|medium|complex> [--thread <tid>] --body \"<full user ask + attachments>\"`), then `{baldric_bin} dispatch <slug> [--thread <tid>]`. Once dispatched, `baldricd` automatically patches that Telegram thread directly through to the Worker so follow-ups go straight to the Worker!
    - **Worker, Repo & Watchdog Reports (`worker_report`):** You are the **single Chief-of-Staff voice** to the user and keep tabs on all subworkers. Sync the Action Ledger immediately (if `worker_status=done`, close matching ledger items via `{baldric_bin} ledger done <L-xxx>`; if `blocked`/`approval`, keep `waiting`). Relay concisely via `{baldric_bin} send [--thread <tid>]`:
      - `worker_status=approval`: send with `--kind approval --task <slug>` so Telegram renders Approve/Reject buttons.
@@ -725,8 +779,8 @@ CLI helper: `{baldric_bin}`\n\n\
 {deltas_json}\n\
 ```\n\n\
 ## Two-Pass Dreaming Procedure\n\
-1. **Pass 1 — Extract candidate deltas:** Inspect ONLY the deltas listed above (`changed_tasks`, `ledger_history_deltas`, `changed_projects`, `topic_thread_messages`, and `reported.md` if changed). Apply the strict promotion bar:\n\
-   - Promote ONLY facts that are **verified** (observed or `#direct`), **durable** (still useful in 6 weeks), and **non-obvious** — including recurring household/home patterns (e.g. into `topics/home.md`), side-project/hobby interests (e.g. into `topics/interests.md`), and durable nuggets from topic-bound Telegram threads (into their matching `topics/<topic_slug>.md`).\n\
+1. **Pass 1 — Extract candidate deltas:** Inspect ONLY the deltas listed above (`changed_tasks`, `ledger_history_deltas`, `changed_projects`, `topic_thread_messages`, `spark_feedback_deltas`, and `reported.md` if changed). Apply the strict promotion bar:\n\
+   - Promote ONLY facts that are **verified** (observed or `#direct`), **durable** (still useful in 6 weeks), and **non-obvious** — including recurring household/home patterns (e.g. into `topics/home.md`), side-project/hobby interests and taste signals from `spark_feedback_deltas` (`liked` vs `dismissed` sparks into `topics/interests.md`), and durable nuggets from topic-bound chat threads (into their matching `topics/<topic_slug>.md`).\n\
    - Tag every promoted fact with `#direct` or `#time:YYYY-MM-DD` plus a source pointer `(src: ...)`.\n\
    - Leave transient status, guesses, one-off errands, and debug steps out of `topics/*.md`.\n\
 2. **Pass 2 — Merge in place:** For each affected topic, read `topics/<name>.md`, merge/deduplicate/prune superseded bullets in place (`#direct` overrides older inferred notes), cap each topic at <= {max_top} lines (split into two files if over cap), write via `{baldric_bin} topic write <slug> --description \"...\" --entities \"...\"`, and keep `PREFERENCES.md` under {max_pref} lines.\n\
@@ -1183,6 +1237,149 @@ CLI helper: `{baldric_bin}`\n\n\
    - `{baldric_bin} review-mark`\n\
    - `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
         home = paths.home.display(),
+    )
+}
+
+pub fn build_scout_prompt(
+    cfg: &BaldricConfig,
+    db: &BaldricDB,
+    run_id: &str,
+    manual: bool,
+    target_route: Option<&crate::route::RouteId>,
+) -> String {
+    let paths = cfg.paths();
+    let now = utc_now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let end_day = (now + Duration::days(7)).format("%Y-%m-%d").to_string();
+
+    let prefs = read_preferences_for_role(cfg, PromptRole::Scout);
+    let prefs_section = format_preferences_section("PREFERENCES.md (Relevant Rules)", &prefs);
+    let interests = read_capped(&paths.topics_dir().join("interests.md"), cfg.max_topic_lines);
+    let home_topic = read_capped(&paths.topics_dir().join("home.md"), cfg.max_topic_lines);
+    let projects_state = read_capped(&paths.topics_dir().join("projects-state.md"), 90);
+    let index_text = read_capped(&paths.index_file(), 80);
+
+    let active_ledger = db
+        .list_ledger_items(Some(&["open", "in_progress", "waiting"]), false, 35)
+        .unwrap_or_default();
+    let active_tasks = summarize_active_tasks(cfg);
+
+    let recent_sparks = db.list_sparks(None, 30).unwrap_or_default();
+    let kept_feeds = db.list_feed_items_by_status("kept", 8).unwrap_or_default();
+    let feed_hits_section = if kept_feeds.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = kept_feeds
+            .iter()
+            .map(|it| {
+                let why = if it.filter_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — *{}*", it.filter_reason)
+                };
+                format!("- [{}] **{}** ({}){why}", it.feed_name, it.title, it.link)
+            })
+            .collect();
+        format!(
+            "## Distilled Feed Hits (Pre-Filtered by OpenCode Go `{}`)\n{}\n\n",
+            cfg.opencode_filter_model,
+            lines.join("\n")
+        )
+    };
+    let sparks_history = if recent_sparks.is_empty() {
+        "(none yet — this is your first scout pass!)".to_string()
+    } else {
+        recent_sparks
+            .iter()
+            .map(|s| {
+                let fb = if s.feedback.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — note: {}", s.feedback)
+                };
+                format!(
+                    "- `{}` [{} | {}] {} (sources: {}; key: `{}`){fb}",
+                    s.id,
+                    s.status,
+                    s.category,
+                    s.title,
+                    s.sources,
+                    s.dedup_key.as_deref().unwrap_or("-")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let calendar_hint = if cfg.gcalendar_enabled {
+        format!(
+            "- **Calendar RO:** run `gcalendar readonly events --start {today}T00:00:00Z --end {end_day}T23:59:59Z --max 25 --json` (check `topics/calendar.md` for secondary calendars like `RB oncall calendar`) to spot upcoming prep needs OR open evening/weekend windows.\n"
+        )
+    } else {
+        String::new()
+    };
+    let mail_hint = if cfg.gmail_enabled || cfg.icloud_imap_enabled {
+        "- **Mail RO (optional):** run a quick `gmail readonly search \"newer_than:3d\" --max 10` or `baldric mail search \"<interest keyword>\"` ONLY if looking for an interesting link/event/thread that intersects with `topics/interests.md` or upcoming prep.\n"
+    } else {
+        ""
+    };
+
+    let thread_flag = target_route
+        .and_then(|r| r.cli_thread_arg())
+        .map(|tid| format!("--thread {tid} "))
+        .unwrap_or_default();
+    let route_note = target_route
+        .map(|r| format!("Target Discord route: `{}` (pass `--thread {}` on `baldric spark add`)", r.canonical(), r.canonical()))
+        .unwrap_or_else(|| "Target Discord route: default Discord channel (or pass `--thread dc:<id>`)".into());
+    let baldric_bin = baldric_bin_str(cfg);
+    let mode_note = if manual {
+        "Manual `/scout` trigger — try to surface 1–2 genuinely great sparks if warranted, but still skip fluff."
+    } else {
+        "Scheduled daily Scout pass — silence is better than filler! Post 0–2 sparks max."
+    };
+
+    format!(
+        "You are **baldric Scout** (proactive \"tickle your fancy\" analyst, run `{run_id}`, date `{today}`). Follow `.agents/skills/baldric-scout/SKILL.md`.\n\
+{mode_note}\n\n\
+State home: `{home}`\n\
+CLI helper: `{baldric_bin}`\n\
+{route_note}\n\n\
+{prefs_section}## Who Ruben Is — Interests & Tastes (`topics/interests.md`)\n\
+{interests}\n\n\
+## Home & Life Context (`topics/home.md`)\n\
+{home_topic}\n\n\
+## Tracked Projects & Leftovers (`topics/projects-state.md`)\n\
+{projects_state}\n\n\
+## Active Action Ledger (open / in_progress / waiting)\n\
+{ledger}\n\n\
+## Active Tasks\n\
+{active_tasks}\n\n\
+## All Memory Topics (`INDEX.md` — read_file any relevant topic)\n\
+{index_text}\n\n\
+{feed_hits_section}## Past Sparks & Feedback (NEVER repeat these; learn from `liked` vs `dismissed`!)\n\
+{sparks_history}\n\n\
+## Optional Read-Only Signals You May Check\n\
+{calendar_hint}{mail_hint}\
+- **Web Discovery (optional, max 1–2 targeted queries):** you may use `search_web` to spot a genuinely neat recent paper, tool, release, or rabbit hole tightly aligned with `topics/interests.md` or active projects (skip generic SEO fluff).\n\n\
+## Your Job (High-Signal, Zero-Spam Proactivity)\n\
+1. Look across Ruben's interests, home life, projects/leftovers, upcoming calendar/tasks, and (optionally) recent mail/web for **0 to 2 genuinely delightful or high-leverage sparks** across:\n\
+   - `project`: a fun side-project nudge, paused leftover matching an upcoming free window, or cross-repo idea.\n\
+   - `prep`: a proactive shortcut or ahead-of-time prep offer for something coming up in the ledger/calendar.\n\
+   - `discovery`: a specific paper, tool, article, or hardware/math/coding rabbit hole that genuinely matches `topics/interests.md`.\n\
+   - `connection`: a non-obvious link between two things in Ruben's world.\n\
+2. **Hard quality bar:**\n\
+   - Every spark MUST intersect **at least 2 concrete signals** (cite them in `--sources`).\n\
+   - Keep each spark tight (2–4 crisp lines: the hook, *why* it connects to Ruben, and an optional 1-line offer like *\"Reply in a thread if you want me to spin up a worker...\"*).\n\
+   - NEVER repeat anything in Past Sparks above. Respect `dismissed` patterns and lean into `liked` patterns.\n\
+   - If nothing truly crosses the bar today, post **0 sparks** and exit quietly.\n\
+3. For each spark you decide to surface (at most 2), post it to Discord via:\n\
+   `{baldric_bin} spark add \"<crisp title>\" --category <project|prep|discovery|connection> --sources \"<sig1 + sig2>\" --dedup-key \"<stable-slug>\" {thread_flag}--body \"<2-4 crisp lines>\"`\n\
+   (This saves the spark in SQLite and delivers it to Discord with `👍 Interesting` / `👎 Pass` feedback buttons.)\n\
+4. ALWAYS finish cleanly:\n\
+   - `{baldric_bin} scout-mark`\n\
+   - `{baldric_bin} run-finish {run_id} --summary \"<1-line summary>\"`\n",
+        home = paths.home.display(),
+        ledger = format_ledger_for_prompt(&active_ledger),
     )
 }
 

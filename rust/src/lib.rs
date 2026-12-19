@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod local_llm;
 pub mod locks;
 pub mod memory;
+pub mod opencode;
 pub mod projects;
 pub mod prompts;
 pub mod reminders;

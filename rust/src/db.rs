@@ -292,7 +292,91 @@ CREATE TABLE IF NOT EXISTS chat_routes (
 
 CREATE INDEX IF NOT EXISTS idx_chat_routes_surface_parent
     ON chat_routes(surface, parent_id);
+
+CREATE TABLE IF NOT EXISTS sparks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'connection',
+    body TEXT NOT NULL,
+    sources TEXT NOT NULL DEFAULT '',
+    dedup_key TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    feedback TEXT NOT NULL DEFAULT '',
+    route_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sparks_status_created
+    ON sparks(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS feeds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    category TEXT NOT NULL DEFAULT 'general',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_fetched_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feed_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    guid TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    link TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'new',
+    filter_reason TEXT NOT NULL DEFAULT '',
+    fetched_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_feed_items_status_fetched
+    ON feed_items(status, fetched_at DESC);
 "#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Feed {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub category: String,
+    pub enabled: bool,
+    pub last_fetched_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedItem {
+    pub id: i64,
+    pub feed_id: i64,
+    pub feed_name: String,
+    pub guid: String,
+    pub title: String,
+    pub link: String,
+    pub summary: String,
+    pub published_at: String,
+    pub status: String,
+    pub filter_reason: String,
+    pub fetched_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Spark {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub body: String,
+    pub sources: String,
+    pub dedup_key: Option<String>,
+    pub status: String,
+    pub feedback: String,
+    pub route_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
@@ -3182,8 +3266,383 @@ impl BaldricDB {
                 project_id = pid;
             }
         }
+        if project_id.is_empty() {
+            if let Some(pid) = conn
+                .query_row(
+                    "SELECT project_id FROM chat_routes WHERE LOWER(repo_name) = LOWER(?1) AND project_id != '' ORDER BY updated_at DESC LIMIT 1",
+                    params![name],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                project_id = pid;
+            }
+        }
         Ok(Some((name, project_id, last_conv_id)))
     }
+
+    /// List recent Antigravity conversations belonging to a tracked repository:
+    /// returns `(conversation_id, title, last_seen_update_time)` ordered most-recent first.
+    pub fn list_repo_conversations(
+        &self,
+        repo_name: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String)>> {
+        let Some((cname, project_id, last_conv_id)) = self.resolve_repo_target(repo_name)? else {
+            return Ok(Vec::new());
+        };
+        let conn = self.connect()?;
+        let mut out: Vec<(String, String, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        if !project_id.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT conversation_id, title, last_seen_update_time
+                 FROM conversation_watermarks
+                 WHERE project_id = ?1
+                 ORDER BY last_seen_update_time DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![project_id, limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (cid, title, upd) = r?;
+                if !cid.is_empty() && seen.insert(cid.clone()) {
+                    out.push((cid, title, upd));
+                }
+            }
+        }
+
+        if !last_conv_id.is_empty() && !seen.contains(&last_conv_id) && out.len() < limit {
+            let fallback: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT last_conv_title, last_activity_at FROM project_state WHERE name = ?1",
+                    params![cname],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (title, upd) = fallback.unwrap_or_default();
+            out.push((last_conv_id, title, upd));
+        }
+        Ok(out)
+    }
+
+    // --- Proactive Sparks (Scout) ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_spark(
+        &self,
+        title: &str,
+        category: &str,
+        body: &str,
+        sources: &str,
+        dedup_key: Option<&str>,
+        route_id: &str,
+    ) -> Result<Option<Spark>> {
+        let now = utc_now_iso();
+        let clean_cat = match category.trim().to_lowercase().as_str() {
+            "project" | "prep" | "discovery" | "connection" => category.trim().to_lowercase(),
+            _ => "connection".to_string(),
+        };
+        let clean_dedup = dedup_key.map(str::trim).filter(|s| !s.is_empty());
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+
+        if let Some(dk) = clean_dedup {
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM sparks WHERE dedup_key = ?1",
+                    params![dk],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
+
+        let max_num: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(CAST(SUBSTR(id, 3) AS INTEGER)), 0) FROM sparks WHERE id LIKE 'S-%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let new_id = format!("S-{:03}", max_num + 1);
+
+        tx.execute(
+            "INSERT INTO sparks(id, title, category, body, sources, dedup_key, status, feedback, route_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'proposed', '', ?7, ?8, ?9)",
+            params![
+                new_id,
+                title.trim(),
+                clean_cat,
+                body.trim(),
+                sources.trim(),
+                clean_dedup,
+                route_id.trim(),
+                now,
+                now
+            ],
+        )?;
+        let row = tx.query_row(
+            "SELECT id, title, category, body, sources, dedup_key, status, feedback, route_id, created_at, updated_at
+             FROM sparks WHERE id = ?1",
+            params![new_id],
+            row_to_spark,
+        )?;
+        tx.commit()?;
+        Ok(Some(row))
+    }
+
+    pub fn get_spark(&self, id: &str) -> Result<Option<Spark>> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT id, title, category, body, sources, dedup_key, status, feedback, route_id, created_at, updated_at
+                 FROM sparks WHERE id = ?1",
+                params![id.trim()],
+                row_to_spark,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_sparks(&self, status: Option<&str>, limit: usize) -> Result<Vec<Spark>> {
+        let conn = self.connect()?;
+        let mut out = Vec::new();
+        if let Some(st) = status.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, category, body, sources, dedup_key, status, feedback, route_id, created_at, updated_at
+                 FROM sparks WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![st.trim(), limit as i64], row_to_spark)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, category, body, sources, dedup_key, status, feedback, route_id, created_at, updated_at
+                 FROM sparks ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], row_to_spark)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn update_spark_feedback(
+        &self,
+        id: &str,
+        status: &str,
+        feedback: &str,
+    ) -> Result<Option<Spark>> {
+        let clean_status = match status.trim().to_lowercase().as_str() {
+            "proposed" | "liked" | "dismissed" | "acted" => status.trim().to_lowercase(),
+            other => bail!("Invalid spark status '{other}'"),
+        };
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        let n = conn.execute(
+            "UPDATE sparks SET status = ?1, feedback = CASE WHEN ?2 != '' THEN ?2 ELSE feedback END, updated_at = ?3 WHERE id = ?4",
+            params![clean_status, feedback.trim(), now, id.trim()],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.get_spark(id)
+    }
+
+    pub fn list_spark_feedback_since(&self, since_iso: &str, limit: usize) -> Result<Vec<Spark>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, category, body, sources, dedup_key, status, feedback, route_id, created_at, updated_at
+             FROM sparks
+             WHERE status IN ('liked', 'dismissed', 'acted') AND updated_at > ?1
+             ORDER BY updated_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_iso, limit as i64], row_to_spark)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // --- Optional RSS/Atom Feeds (OpenCode Go Pre-Filter -> Scout) ---
+
+    pub fn add_feed(&self, name: &str, url: &str, category: &str) -> Result<Feed> {
+        let now = utc_now_iso();
+        let clean_name = name.trim();
+        let clean_url = url.trim();
+        let clean_cat = if category.trim().is_empty() {
+            "general"
+        } else {
+            category.trim()
+        };
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO feeds(name, url, category, enabled, last_fetched_at, created_at)
+             VALUES (?1, ?2, ?3, 1, '', ?4)
+             ON CONFLICT(url) DO UPDATE SET
+                 name = excluded.name,
+                 category = excluded.category,
+                 enabled = 1",
+            params![clean_name, clean_url, clean_cat, now],
+        )?;
+        let row = conn.query_row(
+            "SELECT id, name, url, category, enabled, last_fetched_at, created_at
+             FROM feeds WHERE url = ?1",
+            params![clean_url],
+            row_to_feed,
+        )?;
+        Ok(row)
+    }
+
+    pub fn list_feeds(&self, enabled_only: bool) -> Result<Vec<Feed>> {
+        let conn = self.connect()?;
+        let sql = if enabled_only {
+            "SELECT id, name, url, category, enabled, last_fetched_at, created_at
+             FROM feeds WHERE enabled = 1 ORDER BY id ASC"
+        } else {
+            "SELECT id, name, url, category, enabled, last_fetched_at, created_at
+             FROM feeds ORDER BY id ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_feed)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_feed(&self, name_or_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let n = if let Ok(id) = name_or_id.trim().parse::<i64>() {
+            conn.execute("DELETE FROM feeds WHERE id = ?1", params![id])?
+        } else {
+            conn.execute(
+                "DELETE FROM feeds WHERE LOWER(name) = LOWER(?1) OR url = ?1",
+                params![name_or_id.trim()],
+            )?
+        };
+        Ok(n > 0)
+    }
+
+    pub fn mark_feed_fetched(&self, feed_id: i64) -> Result<()> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE feeds SET last_fetched_at = ?1 WHERE id = ?2",
+            params![now, feed_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_feed_item(
+        &self,
+        feed_id: i64,
+        guid: &str,
+        title: &str,
+        link: &str,
+        summary: &str,
+        published_at: &str,
+    ) -> Result<Option<i64>> {
+        let now = utc_now_iso();
+        let conn = self.connect()?;
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO feed_items(feed_id, guid, title, link, summary, published_at, status, filter_reason, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'new', '', ?7)",
+            params![feed_id, guid.trim(), title.trim(), link.trim(), summary.trim(), published_at.trim(), now],
+        )?;
+        if inserted == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(conn.last_insert_rowid()))
+        }
+    }
+
+    pub fn list_feed_items_by_status(&self, status: &str, limit: usize) -> Result<Vec<FeedItem>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT fi.id, fi.feed_id, f.name, fi.guid, fi.title, fi.link, fi.summary,
+                    fi.published_at, fi.status, fi.filter_reason, fi.fetched_at
+             FROM feed_items fi
+             JOIN feeds f ON f.id = fi.feed_id
+             WHERE fi.status = ?1
+             ORDER BY fi.fetched_at DESC, fi.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![status.trim(), limit as i64], row_to_feed_item)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_feed_item_status(&self, id: i64, status: &str, reason: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE feed_items SET status = ?1, filter_reason = ?2 WHERE id = ?3",
+            params![status.trim(), reason.trim(), id],
+        )?;
+        Ok(())
+    }
+}
+
+fn row_to_feed(r: &Row<'_>) -> rusqlite::Result<Feed> {
+    Ok(Feed {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        url: r.get(2)?,
+        category: r.get(3)?,
+        enabled: r.get::<_, i64>(4)? != 0,
+        last_fetched_at: r.get(5)?,
+        created_at: r.get(6)?,
+    })
+}
+
+fn row_to_feed_item(r: &Row<'_>) -> rusqlite::Result<FeedItem> {
+    Ok(FeedItem {
+        id: r.get(0)?,
+        feed_id: r.get(1)?,
+        feed_name: r.get(2)?,
+        guid: r.get(3)?,
+        title: r.get(4)?,
+        link: r.get(5)?,
+        summary: r.get(6)?,
+        published_at: r.get(7)?,
+        status: r.get(8)?,
+        filter_reason: r.get(9)?,
+        fetched_at: r.get(10)?,
+    })
+}
+
+fn row_to_spark(r: &Row<'_>) -> rusqlite::Result<Spark> {
+    Ok(Spark {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        category: r.get(2)?,
+        body: r.get(3)?,
+        sources: r.get(4)?,
+        dedup_key: r.get(5)?,
+        status: r.get(6)?,
+        feedback: r.get(7)?,
+        route_id: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
 }
 
 fn placeholders(n: usize) -> String {

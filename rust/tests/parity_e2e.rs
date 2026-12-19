@@ -1148,7 +1148,7 @@ fn telegram_photo_and_document_download_into_inbox_and_repo_thread_handoff() {
             "bonsai",
             "",
             "proj-bonsai",
-            "",
+            "conv-bonsai-1",
             "",
         )
         .unwrap();
@@ -2345,8 +2345,23 @@ fn discord_reactions_message_id_persistence_routing_prompt_and_auto_eyes() {
     let reported_txt = fs::read_to_string(cfg.paths().reported_file()).unwrap_or_default();
     assert!(!reported_txt.contains("👍"));
 
-    // 4. Child thread under bound repo Space: first message materializes chat_route, persists last_message_id,
-    //    and repo_dispatch automatically enqueues & delivers 👀 on that message!
+    // 4. Repo-bound thread with an active conversation_id: message patches straight through
+    //    to repo_dispatch, persists last_message_id, and automatically enqueues & delivers 👀!
+    let child_route = RouteId::discord("777000222");
+    daemon
+        .db
+        .upsert_chat_route(
+            &child_route,
+            "777000111",
+            "fix-reactions",
+            "repo",
+            "baldric",
+            "",
+            "proj-baldric",
+            "conv-baldric-existing",
+            "",
+        )
+        .unwrap();
     dc_state.lock().unwrap().incoming.push(DiscordEvent::MessageCreate {
         message_id: "990002".into(),
         channel_id: "777000222".into(),
@@ -2363,7 +2378,6 @@ fn discord_reactions_message_id_persistence_routing_prompt_and_auto_eyes() {
     let rep = daemon.tick(Some(0)).unwrap();
     assert!(rep.dispatched_run.is_some());
 
-    let child_route = RouteId::discord("777000222");
     let saved_child = daemon.db.get_chat_route(&child_route.canonical()).unwrap().unwrap();
     assert_eq!(saved_child.last_message_id, "990002");
 
@@ -2383,4 +2397,361 @@ fn discord_reactions_message_id_persistence_routing_prompt_and_auto_eyes() {
     assert!(filter_preferences_for_role(sample_prefs, PromptRole::Overseer).contains("Discord reactions"));
     assert!(filter_preferences_for_role(sample_prefs, PromptRole::Worker).contains("Discord reactions"));
     assert!(!filter_preferences_for_role(sample_prefs, PromptRole::RepoWorker).contains("Discord reactions"));
+}
+
+#[test]
+fn discord_repo_threads_overseer_first_smart_bind_and_direct_patch_through() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = load_config(Some(tmp.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.discord_enabled = true;
+    cfg.debounce_sec = 0.0;
+    cfg.save().unwrap();
+
+    let (dc, dc_state) = RecordingDiscord::new();
+    let mut daemon = BaldricDaemon::new(
+        cfg,
+        RecordingTelegram::new(),
+        FakeDispatcher::default(),
+        false,
+    )
+    .unwrap()
+    .with_discord(dc);
+
+    // Seed `misc-pwas` with two existing conversations and a valid project_id.
+    let old_bloated_cid = "e0cd41d0-705c-4ffc-a1c4-64778cee6b00";
+    let find_it_cid = "a1b2c3d4-1111-2222-3333-444455556666";
+    let repo_pid = "2d446749-b4b7-4a1c-855a-224fec02b8f4";
+    daemon
+        .db
+        .upsert_project_state(&baldric::db::ProjectStateUpdate {
+            name: "misc-pwas",
+            path: Some("/Users/ruben/code/misc-pwas"),
+            status: Some("active"),
+            last_conv_id: Some(old_bloated_cid),
+            last_conv_title: Some("old bloated chat"),
+            ..Default::default()
+        })
+        .unwrap();
+    daemon
+        .db
+        .upsert_conversation_watermark(
+            old_bloated_cid,
+            "old bloated chat",
+            repo_pid,
+            "2026-12-18T10:00:00Z",
+            50,
+            "active",
+        )
+        .unwrap();
+    daemon
+        .db
+        .upsert_conversation_watermark(
+            find_it_cid,
+            "Find It PWA polish",
+            repo_pid,
+            "2026-12-18T15:00:00Z",
+            20,
+            "active",
+        )
+        .unwrap();
+
+    // Parent Discord Space bound to `misc-pwas`
+    let space_route = RouteId::discord("1582081896987496603");
+    daemon
+        .db
+        .upsert_chat_route(
+            &space_route,
+            "",
+            "misc-pwas",
+            "repo",
+            "misc-pwas",
+            "",
+            repo_pid,
+            old_bloated_cid,
+            "",
+        )
+        .unwrap();
+
+    // 1. User opens a brand-new Discord child thread inside the repo Space.
+    //    First message MUST go to the Overseer (carrying `space_repo=misc-pwas` + recent convs),
+    //    NOT straight into `old_bloated_cid`!
+    dc_state.lock().unwrap().incoming.push(DiscordEvent::MessageCreate {
+        message_id: "m1".into(),
+        channel_id: "1582096740314783825".into(),
+        parent_id: Some("1582081896987496603".into()),
+        thread_name: Some("Fresh sidebar feature".into()),
+        guild_id: Some("1".into()),
+        author_id: "u1".into(),
+        content: "Build a clean sidebar".into(),
+        attachments: vec![],
+        timestamp: Some("2026-12-19T10:00:00Z".into()),
+    });
+    daemon.tick(Some(0)).unwrap();
+
+    assert_eq!(daemon.dispatcher.send_calls.len(), 0, "must not send to old bloated conv");
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.new_calls[0]["title"], "baldric overseer");
+    let overseer_prompt = daemon.dispatcher.new_calls[0]["prompt"].as_str().unwrap();
+    assert!(overseer_prompt.contains("space_repo=misc-pwas"));
+    assert!(overseer_prompt.contains("Find It PWA polish"));
+    assert!(overseer_prompt.contains(find_it_cid));
+    let overseer_cid = daemon.dispatcher.new_calls[0]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for r in daemon.db.active_runs(None).unwrap() {
+        daemon.db.finish_run(&r.id, "done", "overseer triaged").unwrap();
+    }
+
+    // 2. Overseer dispatches a brand-new repo conversation via CLI (`repo-dispatch --new --thread dc:...`).
+    let disp_out = Command::new(baldric_bin())
+        .args([
+            "--home",
+            &tmp.path().to_string_lossy(),
+            "repo-dispatch",
+            "misc-pwas",
+            "Build a clean sidebar",
+            "--new",
+            "--thread",
+            "dc:1582096740314783825",
+        ])
+        .output()
+        .unwrap();
+    assert!(disp_out.status.success());
+    daemon.tick(Some(0)).unwrap();
+
+    assert_eq!(daemon.dispatcher.new_calls.len(), 2);
+    assert_eq!(daemon.dispatcher.new_calls[1]["project_id"], repo_pid);
+    assert!(daemon.dispatcher.new_calls[1]["title"]
+        .as_str()
+        .unwrap()
+        .contains("Fresh sidebar feature"));
+    let child_cid_1 = daemon.dispatcher.new_calls[1]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(child_cid_1, old_bloated_cid);
+
+    for r in daemon.db.active_runs(None).unwrap() {
+        daemon.db.finish_run(&r.id, "done", "repo finished").unwrap();
+    }
+
+    // 3. Follow-up in the same child thread patches DIRECTLY through to `child_cid_1` (0 Overseer calls!).
+    dc_state.lock().unwrap().incoming.push(DiscordEvent::MessageCreate {
+        message_id: "m2".into(),
+        channel_id: "1582096740314783825".into(),
+        parent_id: Some("1582081896987496603".into()),
+        thread_name: Some("Fresh sidebar feature".into()),
+        guild_id: Some("1".into()),
+        author_id: "u1".into(),
+        content: "Add dark mode toggle too".into(),
+        attachments: vec![],
+        timestamp: Some("2026-12-19T10:01:00Z".into()),
+    });
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.send_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.send_calls[0]["conversation_id"], child_cid_1);
+
+    for r in daemon.db.active_runs(None).unwrap() {
+        daemon.db.finish_run(&r.id, "done", "repo finished").unwrap();
+    }
+
+    // 4. `@overseer` inside the bound thread escalates back to the warm Overseer with `space_repo` + `current_conv`!
+    dc_state.lock().unwrap().incoming.push(DiscordEvent::MessageCreate {
+        message_id: "m3".into(),
+        channel_id: "1582096740314783825".into(),
+        parent_id: Some("1582081896987496603".into()),
+        thread_name: Some("Fresh sidebar feature".into()),
+        guild_id: Some("1".into()),
+        author_id: "u1".into(),
+        content: "@overseer bind this thread to the Find It conversation".into(),
+        attachments: vec![],
+        timestamp: Some("2026-12-19T10:02:00Z".into()),
+    });
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.send_calls.len(), 2);
+    assert_eq!(daemon.dispatcher.send_calls[1]["conversation_id"], overseer_cid);
+    let esc_content = daemon.dispatcher.send_calls[1]["content"].as_str().unwrap();
+    assert!(esc_content.contains("space_repo=misc-pwas"));
+    assert!(esc_content.contains(&format!("current_conv={child_cid_1}")));
+    assert!(esc_content.contains(find_it_cid));
+
+    for r in daemon.db.active_runs(None).unwrap() {
+        daemon.db.finish_run(&r.id, "done", "overseer rebound").unwrap();
+    }
+
+    // 5. Overseer binds the thread to `find_it_cid` via `baldric thread bind ... --conv <cid>`.
+    //    Next message in the thread patches directly through to `find_it_cid`!
+    let bind_out = Command::new(baldric_bin())
+        .args([
+            "--home",
+            &tmp.path().to_string_lossy(),
+            "thread",
+            "bind",
+            "dc:1582096740314783825",
+            "misc-pwas",
+            "--conv",
+            find_it_cid,
+        ])
+        .output()
+        .unwrap();
+    assert!(bind_out.status.success());
+
+    dc_state.lock().unwrap().incoming.push(DiscordEvent::MessageCreate {
+        message_id: "m4".into(),
+        channel_id: "1582096740314783825".into(),
+        parent_id: Some("1582081896987496603".into()),
+        thread_name: Some("Fresh sidebar feature".into()),
+        guild_id: Some("1".into()),
+        author_id: "u1".into(),
+        content: "Continue polishing Find It".into(),
+        attachments: vec![],
+        timestamp: Some("2026-12-19T10:03:00Z".into()),
+    });
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.send_calls.len(), 3);
+    assert_eq!(daemon.dispatcher.send_calls[2]["conversation_id"], find_it_cid);
+}
+
+#[test]
+fn daily_scout_neon_medium_sparks_discord_buttons_dedup_and_dreamer_feedback() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = load_config(Some(tmp.path())).unwrap();
+    cfg.telegram_allowed_chat_id = 42;
+    cfg.discord_enabled = true;
+    cfg.debounce_sec = 0.0;
+    cfg.save().unwrap();
+
+    let (dc, dc_state) = RecordingDiscord::new();
+    let mut daemon = BaldricDaemon::new(
+        cfg.clone(),
+        RecordingTelegram::new(),
+        FakeDispatcher::default(),
+        false,
+    )
+    .unwrap()
+    .with_discord(dc);
+
+    // Seed topics/interests.md and bind a Discord #sparks channel
+    fs::write(
+        cfg.paths().topics_dir().join("interests.md"),
+        "# Interests\n- Loves CHDK camera scripts, math, and Rust tooling. #direct\n",
+    )
+    .unwrap();
+    let sparks_route = RouteId::discord("1582999000111");
+    daemon
+        .db
+        .upsert_chat_route(
+            &sparks_route,
+            "",
+            "sparks",
+            "topic",
+            "",
+            "sparks",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+
+    // 1. `/scout` on Discord triggers a `scout` run on `gemini-4-neon-medium` with interests.md & #sparks route
+    dc_state.lock().unwrap().incoming.push(DiscordEvent::MessageCreate {
+        message_id: "s1".into(),
+        channel_id: "1582999000111".into(),
+        parent_id: None,
+        thread_name: Some("sparks".into()),
+        guild_id: Some("1".into()),
+        author_id: "u1".into(),
+        content: "/scout".into(),
+        attachments: vec![],
+        timestamp: Some("2026-12-20T09:00:00Z".into()),
+    });
+    daemon.tick(Some(0)).unwrap();
+    assert_eq!(daemon.dispatcher.new_calls.len(), 1);
+    assert_eq!(daemon.dispatcher.new_calls[0]["title"], "baldric daily scout");
+    assert_eq!(daemon.dispatcher.new_calls[0]["model"], "gemini-4-neon-medium");
+    let scout_prompt = daemon.dispatcher.new_calls[0]["prompt"].as_str().unwrap();
+    assert!(scout_prompt.contains("CHDK camera scripts"));
+    assert!(scout_prompt.contains("dc:1582999000111"));
+
+    // 2. Scout posts a spark via CLI (`baldric spark add`) -> saved, deduped on repeat, delivered with 👍/👎 buttons!
+    let add1 = Command::new(baldric_bin())
+        .args([
+            "--home",
+            &tmp.path().to_string_lossy(),
+            "spark",
+            "add",
+            "CHDK Lua timelapse script for winter solstice",
+            "--category",
+            "discovery",
+            "--sources",
+            "topics/interests.md + gcalendar",
+            "--dedup-key",
+            "chdk-solstice-2026",
+            "--thread",
+            "dc:1582999000111",
+            "--body",
+            "Clear sky window tomorrow evening matches your CHDK interest.",
+        ])
+        .output()
+        .unwrap();
+    assert!(add1.status.success(), "spark add failed: {}", String::from_utf8_lossy(&add1.stderr));
+    let add1_json: Value = serde_json::from_slice(&add1.stdout).unwrap();
+    assert_eq!(add1_json["deduplicated"], false);
+    assert_eq!(add1_json["spark"]["id"], "S-001");
+
+    // Duplicate dedup_key is skipped cleanly
+    let add_dup = Command::new(baldric_bin())
+        .args([
+            "--home",
+            &tmp.path().to_string_lossy(),
+            "spark",
+            "add",
+            "CHDK Lua timelapse script for winter solstice",
+            "--dedup-key",
+            "chdk-solstice-2026",
+            "--body",
+            "Duplicate",
+        ])
+        .output()
+        .unwrap();
+    assert!(add_dup.status.success());
+    let dup_json: Value = serde_json::from_slice(&add_dup.stdout).unwrap();
+    assert_eq!(dup_json["deduplicated"], true);
+
+    daemon.drain_outbox().unwrap();
+    {
+        let st = dc_state.lock().unwrap();
+        let spark_msg = st
+            .sent_messages
+            .iter()
+            .find(|(ch, txt, _)| ch == "1582999000111" && txt.contains("CHDK Lua timelapse"))
+            .expect("spark should be delivered to Discord #sparks");
+        let comps = spark_msg.2.as_ref().expect("spark should include feedback buttons");
+        let comps_str = comps.to_string();
+        assert!(comps_str.contains("spark_like:S-001"));
+        assert!(comps_str.contains("spark_dismiss:S-001"));
+    }
+
+    // 3. User taps `👍 Interesting` button on Discord -> 0 LLM tokens, marks S-001 `liked`, surfaces in DreamDeltas!
+    let calls_before = daemon.dispatcher.new_calls.len() + daemon.dispatcher.send_calls.len();
+    dc_state.lock().unwrap().incoming.push(DiscordEvent::InteractionButton {
+        interaction_id: "int-spark-1".into(),
+        interaction_token: "tok-1".into(),
+        channel_id: "1582999000111".into(),
+        guild_id: Some("1".into()),
+        user_id: "u1".into(),
+        custom_id: "spark_like:S-001".into(),
+        message_content: "**🔎 Discovery — CHDK Lua timelapse**".into(),
+    });
+    daemon.poll_discord().unwrap();
+    assert_eq!(daemon.dispatcher.new_calls.len() + daemon.dispatcher.send_calls.len(), calls_before);
+    let updated = daemon.db.get_spark("S-001").unwrap().unwrap();
+    assert_eq!(updated.status, "liked");
+
+    let deltas = baldric::memory::scan_dream_deltas(&cfg.paths(), &daemon.db, &cfg).unwrap();
+    assert_eq!(deltas.spark_feedback_deltas.len(), 1);
+    assert_eq!(deltas.spark_feedback_deltas[0]["id"], "S-001");
+    assert_eq!(deltas.spark_feedback_deltas[0]["status"], "liked");
 }

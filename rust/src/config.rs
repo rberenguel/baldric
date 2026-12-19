@@ -11,6 +11,7 @@ use std::process::Command;
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "baldric-bot-token";
 pub const DEFAULT_DISCORD_KEYCHAIN_SERVICE: &str = "baldric-discord-token";
 pub const DEFAULT_ICLOUD_IMAP_KEYCHAIN_SERVICE: &str = "baldric-icloud-imap";
+pub const DEFAULT_OPENCODE_KEYCHAIN_SERVICE: &str = "baldric-opencode-api-key";
 
 pub fn default_models() -> BTreeMap<String, String> {
     BTreeMap::from([
@@ -18,6 +19,7 @@ pub fn default_models() -> BTreeMap<String, String> {
         ("ingest".into(), "flash".into()),
         ("brief".into(), "flash".into()),
         ("review".into(), "flash".into()),
+        ("scout".into(), "gemini-4-neon-medium".into()),
         ("worker_simple".into(), "flash_lite".into()),
         ("worker_standard".into(), "flash".into()),
         ("worker_medium".into(), "gemini-4-neon-medium".into()),
@@ -199,6 +201,8 @@ pub struct BaldricConfig {
     pub ingest_cron: String,
     pub daily_brief_cron: String,
     pub weekly_review_cron: String,
+    pub scout_cron: String,
+    pub sparks_route_id: String,
     pub dreamer_cron: String,
     pub gmail_enabled: bool,
     pub gmail_query: String,
@@ -224,6 +228,12 @@ pub struct BaldricConfig {
     pub local_llm_bin: String,
     pub local_llm_model_path: String,
     pub local_llm_autostart: bool,
+    pub opencode_enabled: bool,
+    pub opencode_base_url: String,
+    pub opencode_keychain_service: String,
+    pub opencode_api_key_file: String,
+    pub opencode_digest_model: String,
+    pub opencode_filter_model: String,
     pub project_roots: Vec<String>,
     pub project_lookback_days: i64,
     pub project_decay_days: i64,
@@ -286,6 +296,8 @@ impl Default for BaldricConfig {
             ingest_cron: "0 7-23 * * *".into(),
             daily_brief_cron: "30 8 * * *".into(),
             weekly_review_cron: "0 19 * * 0".into(),
+            scout_cron: "0 10 * * *".into(),
+            sparks_route_id: String::new(),
             dreamer_cron: "0 3 * * *".into(),
             gmail_enabled: true,
             gmail_query: "in:inbox".into(),
@@ -324,6 +336,17 @@ impl Default for BaldricConfig {
                 .to_string_lossy()
                 .to_string(),
             local_llm_autostart: true,
+            opencode_enabled: false,
+            opencode_base_url: "https://opencode.ai/inference/go".into(),
+            opencode_keychain_service: DEFAULT_OPENCODE_KEYCHAIN_SERVICE.into(),
+            opencode_api_key_file: hd
+                .join(".config")
+                .join("baldric")
+                .join("opencode_api_key")
+                .to_string_lossy()
+                .to_string(),
+            opencode_digest_model: "kimi-k3.1-pro".into(),
+            opencode_filter_model: "glm-5.3".into(),
             project_roots: vec![hd.join("code").to_string_lossy().to_string()],
             project_lookback_days: 21,
             project_decay_days: 21,
@@ -463,6 +486,30 @@ impl BaldricConfig {
 
     pub fn icloud_imap_password(&self) -> String {
         self.icloud_imap_password_with_source().0
+    }
+
+    pub fn opencode_api_key_with_source(&self) -> (String, &'static str) {
+        for var in ["BALDRIC_OPENCODE_API_KEY", "OPENCODE_API_KEY"] {
+            if let Ok(v) = env::var(var) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return (t.to_string(), "env");
+                }
+            }
+        }
+        let kc = Self::read_keychain_secret(&self.opencode_keychain_service);
+        if !kc.is_empty() {
+            return (kc, "keychain");
+        }
+        let f = Self::read_secret_file(&self.opencode_api_key_file);
+        if !f.is_empty() {
+            return (f, "file");
+        }
+        (String::new(), "none")
+    }
+
+    pub fn opencode_api_key(&self) -> String {
+        self.opencode_api_key_with_source().0
     }
 
     pub fn model_for_complexity(&self, complexity: &str) -> String {

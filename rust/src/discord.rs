@@ -196,6 +196,29 @@ pub fn approval_components(task_slug: &str, outbox_id: Option<i64>) -> Value {
     }])
 }
 
+/// Build Discord Message Components (ActionRow with 👍 Interesting / 👎 Pass buttons) for proactive Sparks.
+pub fn spark_components(spark_id: &str) -> Value {
+    let like_cb = format!("spark_like:{spark_id}");
+    let dismiss_cb = format!("spark_dismiss:{spark_id}");
+    json!([{
+        "type": 1,
+        "components": [
+            {
+                "type": 2,
+                "style": 3,
+                "label": "👍 Interesting",
+                "custom_id": like_cb
+            },
+            {
+                "type": 2,
+                "style": 2,
+                "label": "👎 Pass",
+                "custom_id": dismiss_cb
+            }
+        ]
+    }])
+}
+
 /// URL-encode a Discord emoji for reaction endpoints (`/reactions/{emoji}/@me`).
 ///
 /// Accepts Unicode emoji (e.g. `👍`, `👀`, `✅`), custom guild emoji in `name:id` form,

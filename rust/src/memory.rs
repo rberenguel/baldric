@@ -981,6 +981,7 @@ pub struct DreamDeltas {
     pub ledger_history_deltas: Vec<Value>,
     pub changed_projects: Vec<Value>,
     pub topic_thread_messages: Vec<Value>,
+    pub spark_feedback_deltas: Vec<Value>,
     pub reported_changed: bool,
     pub health: MemoryHealth,
 }
@@ -1090,6 +1091,21 @@ pub fn scan_dream_deltas(
         .collect();
 
     let topic_thread_messages = db.list_topic_thread_messages_since(since_iso, 40)?;
+    let spark_feedback_deltas: Vec<Value> = db
+        .list_spark_feedback_since(since_iso, 30)?
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "title": s.title,
+                "category": s.category,
+                "sources": s.sources,
+                "status": s.status,
+                "feedback": s.feedback,
+                "updated_at": s.updated_at,
+            })
+        })
+        .collect();
 
     let reported_changed = paths.reported_file().exists()
         && file_mtime_utc(&paths.reported_file()) > last_dt;
@@ -1103,6 +1119,7 @@ pub fn scan_dream_deltas(
         ledger_history_deltas,
         changed_projects,
         topic_thread_messages,
+        spark_feedback_deltas,
         reported_changed,
         health,
     })

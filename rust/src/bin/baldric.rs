@@ -26,6 +26,7 @@ use baldric::memory::{
     surface_relevant_topics, sync_index_fts, update_task, write_topic, CreateTaskOpts,
     UpdateTaskOpts,
 };
+use baldric::opencode::{digest_material, extract_material, sync_and_filter_feeds};
 use baldric::projects::{scan_antigravity_conversations, scan_code_projects};
 use baldric::render::{render_dot, render_gnuplot, render_svg, RenderOpts};
 use baldric::route::RouteId;
@@ -150,9 +151,12 @@ enum Cmd {
     RepoDispatch {
         repo: String,
         ask: String,
-        /// Start a fresh conversation in the target repo workspace instead of continuing the latest one
+        /// Start a fresh conversation in the target repo workspace instead of continuing an existing one
         #[arg(long)]
         new: bool,
+        /// Target a specific existing Antigravity conversation UUID in that repo
+        #[arg(long)]
+        conv: Option<String>,
         #[arg(long)]
         model: Option<String>,
         /// Reply back into this route / thread (`<tid>`, `tg:<tid>`, or `dc:<id>`) when finished
@@ -270,6 +274,45 @@ enum Cmd {
     },
     /// Record last_review_at = now
     ReviewMark,
+    /// Manage proactive Scout sparks (create, list, record 👍/👎 feedback)
+    Spark {
+        #[command(subcommand)]
+        sub: SparkCmd,
+    },
+    /// Enqueue a daily proactive Scout ("tickle your fancy") run
+    ScoutTrigger {
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[arg(long)]
+        manual: bool,
+        #[arg(long)]
+        dedup_day: bool,
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Record last_scout_at = now
+    ScoutMark,
+    /// Deep-read & digest a URL, PDF, file, or stdin ('-') via optional OpenCode Go (kimi-k3.1-pro)
+    Digest {
+        /// URL (http/https), local file/PDF path, or '-' for stdin
+        source: String,
+        /// Optional focus question or angle
+        #[arg(long)]
+        focus: Option<String>,
+        /// Override OpenCode Go model ID (default: opencode_digest_model)
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional output Markdown file path
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage optional RSS/Atom feeds pre-filtered by OpenCode Go (glm-5.3) for daily Scout
+    Feed {
+        #[command(subcommand)]
+        sub: FeedCmd,
+    },
     /// Render deterministic plots & diagrams (gnuplot, svg, dot) to PNG/PDF/SVG
     Render {
         #[command(subcommand)]
@@ -549,6 +592,72 @@ enum LedgerCmd {
 }
 
 #[derive(Subcommand)]
+enum FeedCmd {
+    /// Subscribe to an RSS or Atom feed
+    Add {
+        name: String,
+        url: String,
+        #[arg(long, default_value = "general")]
+        category: String,
+    },
+    /// List configured RSS/Atom feeds
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a feed by name, URL, or ID
+    Remove {
+        name_or_id: String,
+    },
+    /// Fetch all enabled feeds locally and pre-filter new items via OpenCode Go (glm-5.3)
+    Sync {
+        /// Fetch and store items only without calling OpenCode Go filter
+        #[arg(long)]
+        no_filter: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SparkCmd {
+    /// Save a proactive spark (deduped) and enqueue it to Discord with 👍/👎 feedback buttons
+    Add {
+        title: String,
+        /// project | prep | discovery | connection
+        #[arg(long, default_value = "connection")]
+        category: String,
+        #[arg(long, default_value = "")]
+        sources: String,
+        #[arg(long)]
+        dedup_key: Option<String>,
+        /// Target Discord route (`dc:<channel_id>`)
+        #[arg(long)]
+        thread: Option<String>,
+        /// Spark body text (or '-' for stdin)
+        #[arg(long)]
+        body: String,
+        /// Save to SQLite only without enqueueing to Discord outbox
+        #[arg(long)]
+        no_send: bool,
+    },
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    Feedback {
+        id: String,
+        /// liked | dismissed | acted | proposed
+        #[arg(long)]
+        status: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProjectCmd {
     Update {
         name: String,
@@ -570,6 +679,14 @@ enum ProjectCmd {
     List {
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent Antigravity conversations in a tracked repo (for smart thread binding)
+    Convs {
+        name: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -608,6 +725,12 @@ enum ThreadCmd {
         target: Option<String>,
         #[arg(long)]
         topic: Option<String>,
+        /// Bind explicitly to a specific Antigravity conversation UUID
+        #[arg(long)]
+        conv: Option<String>,
+        /// Bind to the repo without attaching to an existing conversation (next message starts fresh)
+        #[arg(long)]
+        new: bool,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -1136,6 +1259,7 @@ fn main() -> Result<()> {
             repo,
             ask,
             new,
+            conv,
             model,
             thread,
             files,
@@ -1161,6 +1285,11 @@ fn main() -> Result<()> {
             let resolved = db.resolve_repo_target(&repo)?;
             let (canonical_repo, project_id, last_conv_id) = resolved
                 .unwrap_or_else(|| (repo.clone(), String::new(), String::new()));
+            let explicit_conv = conv
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let model_str = model.unwrap_or_else(|| cfg.model_for_complexity("medium"));
             let mut payload = json!({
                 "repo_name": canonical_repo,
@@ -1168,6 +1297,9 @@ fn main() -> Result<()> {
                 "force_new": new,
                 "model": model_str,
             });
+            if let Some(ref c) = explicit_conv {
+                payload["conversation_id"] = Value::String(c.clone());
+            }
             let parsed_route = match thread.as_deref() {
                 Some(raw) => Some(RouteId::parse(raw)?),
                 None => None,
@@ -1182,20 +1314,29 @@ fn main() -> Result<()> {
             if !resolved_files.is_empty() {
                 payload["files"] = json!(resolved_files);
             }
+            let event_conv = if new {
+                None
+            } else if let Some(ref c) = explicit_conv {
+                Some(c.as_str())
+            } else if !last_conv_id.is_empty() && parsed_route.is_none() {
+                Some(last_conv_id.as_str())
+            } else {
+                None
+            };
             let eid = db.enqueue_event(
                 "cli",
                 "repo_dispatch",
                 &payload,
                 None,
                 Some(&canonical_repo),
-                if last_conv_id.is_empty() { None } else { Some(&last_conv_id) },
+                event_conv,
                 6,
             )?;
             print_json(&json!({
                 "event_id": eid,
                 "repo": canonical_repo,
                 "project_id": project_id,
-                "last_conv_id": last_conv_id,
+                "conversation_id": explicit_conv.as_deref().unwrap_or(if new { "" } else { &last_conv_id }),
                 "force_new": new,
                 "model": model_str,
                 "thread_id": parsed_route.as_ref().map(|r| r.to_thread_json()).unwrap_or(Value::Null),
@@ -1384,12 +1525,25 @@ fn main() -> Result<()> {
                     thread_id,
                     target,
                     topic,
+                    conv,
+                    new,
                     title,
                     model,
                 } => {
                     let route = RouteId::parse(&thread_id)?;
+                    let existing = db.get_chat_route(&route.canonical())?;
+                    let parent_id = existing
+                        .as_ref()
+                        .map(|e| e.parent_id.clone())
+                        .unwrap_or_default();
+                    let existing_title = existing
+                        .as_ref()
+                        .map(|e| e.title.clone())
+                        .filter(|s| !s.is_empty());
                     let saved = if let Some(ts) = topic.as_deref() {
-                        let t = title.unwrap_or_else(|| ts.to_string());
+                        let t = title
+                            .or(existing_title)
+                            .unwrap_or_else(|| ts.to_string());
                         let slug = ensure_topic_exists(
                             &cfg.paths(),
                             &db,
@@ -1399,7 +1553,7 @@ fn main() -> Result<()> {
                         )?;
                         db.upsert_chat_route(
                             &route,
-                            "",
+                            &parent_id,
                             &t,
                             "topic",
                             "",
@@ -1409,21 +1563,35 @@ fn main() -> Result<()> {
                             model.as_deref().unwrap_or(""),
                         )?
                     } else if let Some(raw) = target.as_deref() {
-                        if let Some((cname, pid, cid)) = db.resolve_repo_target(raw)? {
-                            let t = title.unwrap_or_else(|| cname.clone());
+                        if let Some((cname, pid, default_cid)) = db.resolve_repo_target(raw)? {
+                            let t = title
+                                .or(existing_title)
+                                .unwrap_or_else(|| cname.clone());
+                            let effective_cid = if new {
+                                String::new()
+                            } else if let Some(c) = conv.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                c.to_string()
+                            } else {
+                                default_cid
+                            };
+                            if new {
+                                let _ = db.clear_chat_route_conversation(&route);
+                            }
                             db.upsert_chat_route(
                                 &route,
-                                "",
+                                &parent_id,
                                 &t,
                                 "repo",
                                 &cname,
                                 "",
                                 &pid,
-                                &cid,
+                                &effective_cid,
                                 model.as_deref().unwrap_or(""),
                             )?
                         } else {
-                            let t = title.unwrap_or_else(|| raw.to_string());
+                            let t = title
+                                .or(existing_title)
+                                .unwrap_or_else(|| raw.to_string());
                             let slug = ensure_topic_exists(
                                 &cfg.paths(),
                                 &db,
@@ -1433,7 +1601,7 @@ fn main() -> Result<()> {
                             )?;
                             db.upsert_chat_route(
                                 &route,
-                                "",
+                                &parent_id,
                                 &t,
                                 "topic",
                                 "",
@@ -2047,6 +2215,37 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+                ProjectCmd::Convs {
+                    name,
+                    limit,
+                    json: as_json,
+                } => {
+                    let rows = db.list_repo_conversations(&name, limit)?;
+                    if as_json {
+                        let out: Vec<Value> = rows
+                            .into_iter()
+                            .map(|(cid, title, updated_at)| {
+                                json!({
+                                    "conversation_id": cid,
+                                    "title": title,
+                                    "updated_at": updated_at,
+                                })
+                            })
+                            .collect();
+                        print_json(&out)?;
+                    } else if rows.is_empty() {
+                        println!("(no known conversations for '{name}')");
+                    } else {
+                        for (cid, title, upd) in rows {
+                            let day = &upd[..10.min(upd.len())];
+                            println!(
+                                "- `{}` ({day}) {}",
+                                cid,
+                                if title.is_empty() { "(untitled)" } else { &title }
+                            );
+                        }
+                    }
+                }
                 ProjectCmd::Decay => {
                     let paused = db.decay_stale_projects(cfg.project_decay_days, None)?;
                     let decayed = db.decay_old_conversations(cfg.conversation_decay_days, None)?;
@@ -2353,6 +2552,231 @@ fn main() -> Result<()> {
             print_json(&json!({"last_review_at": now}))?;
         }
 
+        Cmd::Spark { sub } => {
+            init_state(&cfg, &db)?;
+            match sub {
+                SparkCmd::Add {
+                    title,
+                    category,
+                    sources,
+                    dedup_key,
+                    thread,
+                    body,
+                    no_send,
+                } => {
+                    let body_txt = if body == "-" {
+                        read_stdin_trimmed()?
+                    } else {
+                        body
+                    };
+                    let target_route = if let Some(raw) = thread.as_deref() {
+                        Some(RouteId::parse(raw)?)
+                    } else if !cfg.sparks_route_id.trim().is_empty() {
+                        RouteId::parse(&cfg.sparks_route_id).ok()
+                    } else if !cfg.discord_default_channel_id.trim().is_empty() {
+                        Some(RouteId::discord(&cfg.discord_default_channel_id))
+                    } else {
+                        db.list_chat_routes(Some("discord"))?
+                            .into_iter()
+                            .find(|rt| {
+                                matches!(rt.topic_slug.to_lowercase().as_str(), "sparks" | "radar")
+                                    || matches!(rt.title.to_lowercase().as_str(), "sparks" | "radar")
+                            })
+                            .and_then(|rt| RouteId::parse(&rt.route_id).ok())
+                    };
+                    let route_str = target_route
+                        .as_ref()
+                        .map(|r| r.canonical())
+                        .unwrap_or_default();
+                    let created = db.create_spark(
+                        &title,
+                        &category,
+                        &body_txt,
+                        &sources,
+                        dedup_key.as_deref(),
+                        &route_str,
+                    )?;
+                    let Some(spark) = created else {
+                        print_json(&json!({"deduplicated": true, "dedup_key": dedup_key}))?;
+                        return Ok(());
+                    };
+                    let mut outbox_id = None;
+                    if !no_send {
+                        let cat_tag = match spark.category.as_str() {
+                            "project" => "🛠️ Project",
+                            "prep" => "📋 Prep",
+                            "discovery" => "🔎 Discovery",
+                            _ => "✨ Spark",
+                        };
+                        let src_line = if spark.sources.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n_Signals: {}_", spark.sources)
+                        };
+                        let msg = format!(
+                            "**{cat_tag} — {}**\n{}{src_line}",
+                            spark.title, spark.body
+                        );
+                        let mut meta = serde_json::Map::new();
+                        meta.insert("spark_id".into(), Value::String(spark.id.clone()));
+                        if let Some(r) = &target_route {
+                            meta.insert("route_id".into(), Value::String(r.canonical()));
+                            let tv = r.to_thread_json();
+                            if !tv.is_null() {
+                                meta.insert("thread_id".into(), tv);
+                            }
+                        }
+                        let ch = target_route
+                            .as_ref()
+                            .map(|r| r.surface().as_str())
+                            .unwrap_or("discord");
+                        outbox_id = db.enqueue_outbox_on_channel(
+                            ch,
+                            &msg,
+                            "spark",
+                            None,
+                            Some(&format!("spark:{}", spark.id)),
+                            Some(&Value::Object(meta)),
+                        )?;
+                    }
+                    print_json(&json!({
+                        "spark": spark,
+                        "deduplicated": false,
+                        "outbox_id": outbox_id,
+                    }))?;
+                }
+                SparkCmd::List {
+                    status,
+                    limit,
+                    json: as_json,
+                } => {
+                    let rows = db.list_sparks(status.as_deref(), limit)?;
+                    if as_json {
+                        print_json(&rows)?;
+                    } else if rows.is_empty() {
+                        println!("(no sparks yet)");
+                    } else {
+                        for s in rows {
+                            println!(
+                                "- {} [{} | {}] {} ({})",
+                                s.id, s.status, s.category, s.title, s.sources
+                            );
+                        }
+                    }
+                }
+                SparkCmd::Feedback { id, status, note } => {
+                    let updated = db.update_spark_feedback(&id, &status, &note)?;
+                    print_json(&json!({"updated": updated}))?;
+                }
+            }
+        }
+
+        Cmd::ScoutTrigger {
+            reason,
+            manual,
+            dedup_day,
+            thread,
+        } => {
+            init_state(&cfg, &db)?;
+            let today = &utc_now_iso()[..10];
+            let (src, ext) = if dedup_day {
+                ("schedule", Some(format!("scout_trigger:{today}")))
+            } else {
+                ("cli", None)
+            };
+            let mut pl = json!({"reason": reason, "manual": manual});
+            if let Some(raw) = thread.as_deref() {
+                let r = RouteId::parse(raw)?;
+                pl["route_id"] = Value::String(r.canonical());
+                let tv = r.to_thread_json();
+                if !tv.is_null() {
+                    pl["thread_id"] = tv;
+                }
+            }
+            let eid = db.enqueue_event(src, "scout_trigger", &pl, ext.as_deref(), None, None, 2)?;
+            print_json(&json!({"event_id": eid, "deduplicated": eid.is_none()}))?;
+        }
+
+        Cmd::ScoutMark => {
+            init_state(&cfg, &db)?;
+            let now = utc_now_iso();
+            db.set_kv("last_scout_at", &now)?;
+            print_json(&json!({"last_scout_at": now}))?;
+        }
+
+        Cmd::Digest {
+            source,
+            focus,
+            model,
+            out,
+            json: as_json,
+        } => {
+            init_state(&cfg, &db)?;
+            let raw_text = if source.trim() == "-" {
+                read_stdin_trimmed()?
+            } else {
+                extract_material(&source)?
+            };
+            if raw_text.trim().is_empty() {
+                bail!("No text extracted from '{source}'");
+            }
+            let res = digest_material(
+                &cfg,
+                &db,
+                &source,
+                &raw_text,
+                focus.as_deref(),
+                model.as_deref(),
+                None,
+            )?;
+            if let Some(out_path) = out {
+                let dest = expand_tilde(&out_path.to_string_lossy());
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&dest, format!("{}\n", res.digest))?;
+            }
+            if as_json {
+                print_json(&res)?;
+            } else {
+                println!("{}", res.digest);
+            }
+        }
+
+        Cmd::Feed { sub } => {
+            init_state(&cfg, &db)?;
+            match sub {
+                FeedCmd::Add {
+                    name,
+                    url,
+                    category,
+                } => {
+                    let row = db.add_feed(&name, &url, &category)?;
+                    print_json(&row)?;
+                }
+                FeedCmd::List { json: as_json } => {
+                    let rows = db.list_feeds(false)?;
+                    if as_json {
+                        print_json(&rows)?;
+                    } else if rows.is_empty() {
+                        println!("(no feeds configured)");
+                    } else {
+                        for f in rows {
+                            println!("- #{} [{}] {} — {}", f.id, f.category, f.name, f.url);
+                        }
+                    }
+                }
+                FeedCmd::Remove { name_or_id } => {
+                    let removed = db.remove_feed(&name_or_id)?;
+                    print_json(&json!({"removed": removed, "target": name_or_id}))?;
+                }
+                FeedCmd::Sync { no_filter } => {
+                    let res = sync_and_filter_feeds(&cfg, &db, !no_filter, None, None)?;
+                    print_json(&res)?;
+                }
+            }
+        }
+
         Cmd::Render { sub } => {
             init_state(&cfg, &db)?;
             let load_src = |input: &str| -> Result<String> {
@@ -2527,6 +2951,15 @@ fn main() -> Result<()> {
                 Some("weekly-review"),
                 None,
             )?;
+            let (s_id, s_due) = db.add_schedule_timer(
+                &cfg.scout_cron,
+                &cfg.timezone,
+                "Daily proactive Scout (sparks & connections)",
+                &json!({"event_kind": "scout_trigger"}),
+                None,
+                Some("daily-scout"),
+                None,
+            )?;
             let (d_id, d_due) = db.add_schedule_timer(
                 &cfg.dreamer_cron,
                 &cfg.timezone,
@@ -2542,6 +2975,7 @@ fn main() -> Result<()> {
                     {"id": i_id, "cron": cfg.ingest_cron, "next_due_at": i_due},
                     {"id": b_id, "cron": cfg.daily_brief_cron, "next_due_at": b_due},
                     {"id": r_id, "cron": cfg.weekly_review_cron, "next_due_at": r_due},
+                    {"id": s_id, "cron": cfg.scout_cron, "next_due_at": s_due},
                     {"id": d_id, "cron": cfg.dreamer_cron, "next_due_at": d_due},
                 ]
             }))?;
