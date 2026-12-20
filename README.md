@@ -107,7 +107,7 @@ Slash and text commands are routed through the same unified pipeline on both Dis
 
 - **Chief of Staff (Tier-0 = 0 LLM tokens unless noted):**
   - `/brief` / `/brief-now` — cached daily brief (0 tokens) / generate fresh brief
-  - `/scout` — run a proactive `Neon Medium` Scout pass (posts 0–2 sparks to Discord `#sparks` with `👍`/`👎` buttons)
+  - `/scout` — run a proactive `Neon Medium` Scout pass (posts 0–2 sparks + max 1 `🧭 Taste Check` calibration/day to Discord `#sparks` with `👍`/`👎` buttons)
   - `/review` — lightweight weekly project, stale-leftover (>14d), & memory review
   - `/ledger` — prioritized open/waiting action items
   - `/done <L-001>` / `/dismiss <L-001>` / `/snooze <L-001> <2h|1d>` / `/p0..p3 <L-001>` — update ledger items (0 tokens)

@@ -3346,7 +3346,9 @@ impl BaldricDB {
     ) -> Result<Option<Spark>> {
         let now = utc_now_iso();
         let clean_cat = match category.trim().to_lowercase().as_str() {
-            "project" | "prep" | "discovery" | "connection" => category.trim().to_lowercase(),
+            "project" | "prep" | "discovery" | "connection" | "calibration" => {
+                category.trim().to_lowercase()
+            }
             _ => "connection".to_string(),
         };
         let clean_dedup = dedup_key.map(str::trim).filter(|s| !s.is_empty());

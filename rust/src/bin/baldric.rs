@@ -622,7 +622,7 @@ enum SparkCmd {
     /// Save a proactive spark (deduped) and enqueue it to Discord with 👍/👎 feedback buttons
     Add {
         title: String,
-        /// project | prep | discovery | connection
+        /// project | prep | discovery | connection | calibration
         #[arg(long, default_value = "connection")]
         category: String,
         #[arg(long, default_value = "")]
@@ -2606,6 +2606,7 @@ fn main() -> Result<()> {
                             "project" => "🛠️ Project",
                             "prep" => "📋 Prep",
                             "discovery" => "🔎 Discovery",
+                            "calibration" => "🧭 Taste Check",
                             _ => "✨ Spark",
                         };
                         let src_line = if spark.sources.is_empty() {

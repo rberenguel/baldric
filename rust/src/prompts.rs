@@ -1367,13 +1367,14 @@ CLI helper: `{baldric_bin}`\n\
    - `prep`: a proactive shortcut or ahead-of-time prep offer for something coming up in the ledger/calendar.\n\
    - `discovery`: a specific paper, tool, article, or hardware/math/coding rabbit hole that genuinely matches `topics/interests.md`.\n\
    - `connection`: a non-obvious link between two things in Ruben's world.\n\
+   - `calibration` (optional, **max 1 per day**): if you notice a recurring or emerging theme across projects, tasks, mail, or threads that is NOT yet confirmed `#direct` in `topics/interests.md`, you may post a crisp 1-line check-in asking whether it's an ongoing interest to scout for or just a one-off (Ruben can answer with one tap on `👍 Interesting` / `👎 Pass` or reply in a thread).\n\
 2. **Hard quality bar:**\n\
    - Every spark MUST intersect **at least 2 concrete signals** (cite them in `--sources`).\n\
    - Keep each spark tight (2–4 crisp lines: the hook, *why* it connects to Ruben, and an optional 1-line offer like *\"Reply in a thread if you want me to spin up a worker...\"*).\n\
    - NEVER repeat anything in Past Sparks above. Respect `dismissed` patterns and lean into `liked` patterns.\n\
    - If nothing truly crosses the bar today, post **0 sparks** and exit quietly.\n\
-3. For each spark you decide to surface (at most 2), post it to Discord via:\n\
-   `{baldric_bin} spark add \"<crisp title>\" --category <project|prep|discovery|connection> --sources \"<sig1 + sig2>\" --dedup-key \"<stable-slug>\" {thread_flag}--body \"<2-4 crisp lines>\"`\n\
+3. For each spark you decide to surface (at most 2, plus at most 1 `calibration` check-in), post it to Discord via:\n\
+   `{baldric_bin} spark add \"<crisp title>\" --category <project|prep|discovery|connection|calibration> --sources \"<sig1 + sig2>\" --dedup-key \"<stable-slug>\" {thread_flag}--body \"<1-4 crisp lines>\"`\n\
    (This saves the spark in SQLite and delivers it to Discord with `👍 Interesting` / `👎 Pass` feedback buttons.)\n\
 4. ALWAYS finish cleanly:\n\
    - `{baldric_bin} scout-mark`\n\
